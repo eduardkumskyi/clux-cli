@@ -23,23 +23,35 @@ type Capabilities struct {
 	// FreeSlots reports how many slots no workspace holds (nil: all free).
 	FreeSlots func() int
 
-	loadConfig func() (*Config, error)
-	pfStatus   func() (PFStatus, error)
-	xcodeProbe func(ctx context.Context) (string, []string)
-	now        func() time.Time
+	loadConfig  func() (*Config, error)
+	pfStatus    func() (PFStatus, error)
+	xcodeProbe  func(ctx context.Context) (string, []string)
+	dockerProbe func(ctx context.Context) (DockerEngine, bool)
+	now         func() time.Time
 
 	mu       sync.Mutex
 	xcAt     time.Time
 	xcode    string
 	runtimes []string
+	dkAt     time.Time
+	dkOK     bool
+	docker   DockerEngine
 }
 
-// Collect returns {"runtimes": [...], "native_macos": {...}}. "native_macos"
-// is listed as a runtime only while it can actually run a workspace
-// (installed, supervisor answering, pf active); "installed" alone tells the
-// UI to show what's wrong.
+// Collect returns {"runtimes": [...], "docker": {...}, "native_macos": {...}}.
+// "docker" (the engine's own CPUs and memory) is present while Docker
+// answers. "native_macos" is listed as a runtime only while it can actually
+// run a workspace (installed, supervisor answering, pf active); "installed"
+// alone tells the UI to show what's wrong.
 func (c *Capabilities) Collect(ctx context.Context) map[string]any {
 	caps := map[string]any{"runtimes": []string{"docker"}}
+	now := time.Now
+	if c.now != nil {
+		now = c.now
+	}
+	if engine, ok := c.dockerInfo(ctx, now()); ok {
+		caps["docker"] = map[string]any{"ncpu": engine.CPUs, "mem_total_mb": engine.MemoryMB}
+	}
 	if runtime.GOOS != "darwin" {
 		return caps
 	}
@@ -50,10 +62,6 @@ func (c *Capabilities) Collect(ctx context.Context) map[string]any {
 	cfg, err := load()
 	if err != nil {
 		return caps
-	}
-	now := time.Now
-	if c.now != nil {
-		now = c.now
 	}
 	version, sandbox := "", "unavailable"
 	supOK := false
