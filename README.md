@@ -72,7 +72,7 @@ Run `clux help` for the full command list.
 | `clux login` | `--token <PAT>` (optional)<br>`--backend-url <url>` (default `https://api.clux.space`, or the one stored before) | Without `--token`: browser login. Prints `To connect this computer, open: <url> and confirm the code ABCD-EFGH`, opens the browser (not over SSH), polls until you confirm, deny, or the code expires (10 min). On a computer that was connected before, the backend returns the same host. With `--token`: verifies the token by registering once. Either way it stores credentials in `~/.clux/config.json` and restarts the background service if it runs. |
 | `clux logout` | none | Stops and removes the background service, then removes stored credentials (your answers to the one-time questions are kept). |
 | `clux whoami` | none | Shows the identity of the currently configured host (dials the backend to re-verify stored credentials). While `clux host start` or the background service runs, it answers from local config instead, since a second register would replace the live tunnel; `clux doctor` then only checks that the backend is reachable. |
-| `clux doctor` | none | Checks the local environment: Docker CLI reachability, whether the Docker daemon can actually run CPU/memory resource-limited containers (catches cgroup v2 "threaded mode" setups that reject `--cpus`/`--memory` before a workspace start fails the same way), stored credentials, system info collection, and backend connectivity. |
+| `clux doctor` | none | Checks the local environment: Docker CLI reachability, whether the Docker daemon can actually run privileged, CPU/memory resource-limited containers with their own cgroup namespace (catches daemons that refuse `--privileged` and cgroup v2 "threaded mode" setups that reject `--cpus`/`--memory`, before a workspace start fails the same way), stored credentials, system info collection, and backend connectivity. |
 | `clux host start` | `--foreground` (stay in this terminal, never offer the service; what the service runs)<br>`--background` (use the service even after an earlier "no")<br>`--interval <duration>` (default `30s`)<br>`--no-native-prompt` (macOS: don't offer the native runtime) | Registers this machine and keeps it online: opens the tunnel, sends heartbeats on the given interval, and answers workspace lifecycle commands from the backend. Reconnects automatically (see *Connection resilience*). In a terminal it first logs in if needed and offers the background service (see *Usage*); if the service already runs it says so and exits 0. Only one instance runs per machine (`~/.clux/host.lock`). Exits cleanly on SIGINT/SIGTERM; running workspace containers are left running. |
 | `clux host stop` | none | Stops the background service and removes it, so it does not start at the next login. If a `clux host start` runs in a terminal, says so (stop it with Ctrl+C there). |
 | `clux host status` | none | Local summary (does not dial the backend): background service state and pid, a terminal instance if any, host name/id, backend, CLI version, last connection event from the log, native runtime slots and the workspaces they hold. |
@@ -127,6 +127,20 @@ again` and exits cleanly, so launchd/systemd leave it stopped; `clux host
 status` shows the same hint, and the next `clux host start` in a terminal
 logs in again and brings the service back. `clux host stop` and
 `clux logout` remove it. It never touches the native runtime's root daemons.
+
+## Linux container workspaces
+
+A workspace is the same Linux image as a cloud workspace, started the same
+way: `docker run --privileged --cgroupns=private`, with `/workspace` (and the
+workspace's own Docker data under `/workspace/.docker-data`) in a named
+Docker volume per workspace, on the `clux-sandbox` bridge network, limited
+by `--cpus`/`--memory`. Privileged is what lets `docker` and
+`docker compose` work inside the workspace. On Docker Desktop that is
+confined to Docker Desktop's Linux VM; on a Linux host it is
+root-equivalent on the host (see `SECURITY.md`). Every start removes the
+workspace's container and runs it again, so a workspace created by an older
+CLI (unprivileged, no Docker inside) gets Docker on its first start after
+`clux update`.
 
 ## Native macOS runtime (iOS development)
 

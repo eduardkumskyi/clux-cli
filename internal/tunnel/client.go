@@ -111,10 +111,14 @@ func errTokenRejected(format string, a ...any) error {
 //
 // host_exec: runs owner-approved host_exec.run commands (internal/hostexec);
 // POSIX only.
+//
+// docker_in_docker: container workspaces run privileged, so Docker works
+// inside them as in the cloud (internal/dockerhost). Hosts without it run
+// them unprivileged: Docker there needs a CLI update and a workspace restart.
 var Features = features()
 
 func features() []string {
-	f := []string{"self_update"}
+	f := []string{"self_update", "docker_in_docker"}
 	if runtime.GOOS != "windows" {
 		f = append(f, "host_exec")
 	}

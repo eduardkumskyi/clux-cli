@@ -202,7 +202,7 @@ func runDoctor(args []string) error {
 	}
 
 	check("docker CLI reachable", exec.Command("docker", "version").Run())
-	check("docker can run resource-limited containers", checkDockerResourceLimits())
+	check("docker can run privileged, resource-limited containers", checkDockerResourceLimits())
 
 	cfg, cfgErr := config.Load()
 	check("credentials configured", cfgErr)
@@ -233,14 +233,17 @@ func runDoctor(args []string) error {
 }
 
 // checkDockerResourceLimits verifies the Docker daemon will actually honor
-// --cpus/--memory, the exact flags dockerhost.Start passes on every
-// workspace.start (see internal/dockerhost/lifecycle.go). Some nested/
+// --cpus/--memory and --privileged/--cgroupns=private, the exact flags
+// dockerhost.Start passes on every workspace.start (see
+// internal/dockerhost/lifecycle.go). A daemon whose policy refuses
+// privileged containers fails here too. Some nested/
 // sandboxed Docker setups run cgroup v2 in "threaded" mode, which rejects
 // these flags outright -- and since every workspace start uses them, that
 // failure mode would otherwise only surface the first time a user tries to
 // start a workspace, not here at doctor time where it's actionable.
 func checkDockerResourceLimits() error {
-	out, err := exec.Command("docker", "run", "--rm", "--cpus", "0.1", "--memory", "64m", "busybox", "true").CombinedOutput()
+	out, err := exec.Command("docker", "run", "--rm", "--privileged", "--cgroupns", "private",
+		"--cpus", "0.1", "--memory", "64m", "busybox", "true").CombinedOutput()
 	if err == nil {
 		return nil
 	}
@@ -250,5 +253,5 @@ func checkDockerResourceLimits() error {
 		return fmt.Errorf("docker daemon's cgroup v2 is in \"threaded\" mode and rejects --cpus/--memory -- every workspace start will fail the same way (docker said: %s)", strings.TrimSpace(msg))
 	}
 
-	return fmt.Errorf("docker run with --cpus/--memory failed -- either the busybox test image couldn't be pulled, or this docker daemon doesn't support CPU/memory resource limits (both would break every workspace start): %s", strings.TrimSpace(msg))
+	return fmt.Errorf("docker run with --privileged --cgroupns=private --cpus/--memory failed -- either the busybox test image couldn't be pulled, or this docker daemon doesn't support privileged containers or CPU/memory resource limits (each would break every workspace start): %s", strings.TrimSpace(msg))
 }

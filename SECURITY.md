@@ -16,9 +16,9 @@ local Docker daemon. That IS the feature — a user who configures their
 machine against a backend is choosing to trust that backend to run
 container lifecycle commands on their behalf. We still want to hear about:
 
-- a backend being able to do *more* than that (e.g. escape the sandbox
-  network, run arbitrary non-Docker commands, read/write files outside
-  what Docker itself allows, escalate privileges on the host)
+- a backend being able to do *more* than that (e.g. run arbitrary
+  non-Docker commands through `clux-cli` itself, or start containers other
+  than the workspace containers described below)
 - any way a third party (not the configured backend) can get `clux-cli` to
   execute commands or exfiltrate the stored token
 - credential handling bugs (the PAT in `~/.clux/config.json` is stored in
@@ -28,6 +28,34 @@ container lifecycle commands on their behalf. We still want to hear about:
 Out of scope: the inherent trust the user places in whatever backend they
 configured with `--backend-url`. Pointing out "the backend can tell the
 host to run containers" is the documented design, not a vulnerability.
+
+## Linux container workspaces run privileged
+
+A container workspace runs `docker run --privileged --cgroupns=private`,
+the same way a cloud workspace runs, because the workspace starts its own
+Docker daemon for the user's containers (Docker-in-Docker needs mounts,
+namespaces, cgroups and iptables). A privileged container is not a
+security boundary against the code running in it, and the code running in
+it is the agent's and the user's, steered by the configured backend. What
+that means depends on where Docker runs:
+
+- **Docker Desktop (macOS, Windows), OrbStack, colima and similar:** the
+  container is confined to that product's Linux VM. Workspace code can
+  take over the VM (and every other container in it, including other
+  workspaces), and reach whatever the VM can reach: the files of your
+  computer that Docker Desktop shares with the VM (its File sharing
+  settings; on macOS that includes `/Users` by default) and the network. It is not root on macOS/Windows itself.
+- **Docker Engine on a Linux host:** the container is root-equivalent on
+  the host. Workspace code can load kernel modules, mount the host's disks,
+  and read or change anything on the machine.
+
+So treat connecting a computer to a backend as giving that backend, and the
+agents it runs, root on the Docker host (the VM, on Docker Desktop). Use a
+machine or VM dedicated to it if that is not acceptable. The `clux-sandbox`
+bridge network only keeps workspaces off containers on Docker's default
+bridge; it is not egress control. A computer whose CLI predates this runs
+its workspaces unprivileged (no Docker inside) until it updates and each
+workspace is started again.
 
 ## Native macOS runtime
 
@@ -159,7 +187,7 @@ Further known limits (by design or documented, not vulnerabilities):
   permission bits: a directory a slot can reach only through an ACL entry
   granted by its (non-slot) owner is not walked.
 
-In scope for reports: anything that lets workspace code read or write the
+In scope for reports (native runtime): anything that lets workspace code read or write the
 owner's files or another workspace's files, processes or secrets, talk to
 the owner's localhost services, another workspace's listeners, private/LAN
 addresses or the network without going through the proxy's policy, drive a
