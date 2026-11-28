@@ -77,8 +77,9 @@ func TestPFStatusActive(t *testing.T) {
 }
 
 func TestCapabilities(t *testing.T) {
+	noDocker := func(context.Context) (DockerEngine, bool) { return DockerEngine{}, false }
 	if runtime.GOOS != "darwin" {
-		c := &Capabilities{}
+		c := &Capabilities{dockerProbe: noDocker}
 		if got := c.Collect(context.Background()); !reflect.DeepEqual(got["runtimes"], []string{"docker"}) {
 			t.Fatalf("got %v", got)
 		}
@@ -95,8 +96,9 @@ func TestCapabilities(t *testing.T) {
 		pfStatus: func() (PFStatus, error) {
 			return PFStatus{Enabled: true, RulesLoaded: true, MainAnchor: true, Updated: now.UTC().Format(time.RFC3339)}, nil
 		},
-		xcodeProbe: func(context.Context) (string, []string) { probes++; return "16.4", []string{"iOS 18.6"} },
-		now:        func() time.Time { return now },
+		xcodeProbe:  func(context.Context) (string, []string) { probes++; return "16.4", []string{"iOS 18.6"} },
+		dockerProbe: noDocker,
+		now:         func() time.Time { return now },
 	}
 	got := c.Collect(context.Background())
 	want := map[string]any{
@@ -126,5 +128,50 @@ func TestCapabilities(t *testing.T) {
 	c.loadConfig = func() (*Config, error) { return nil, os.ErrNotExist }
 	if got := c.Collect(context.Background()); got["native_macos"] != nil {
 		t.Fatalf("not installed but got %#v", got)
+	}
+}
+
+func TestParseDockerInfo(t *testing.T) {
+	got, ok := ParseDockerInfo("4 3598110720\n")
+	if !ok || got != (DockerEngine{CPUs: 4, MemoryMB: 3431}) {
+		t.Fatalf("got %+v %v", got, ok)
+	}
+	for _, bad := range []string{"", "4", "x 1", "4 -1", "0 100", "4 1 2"} {
+		if _, ok := ParseDockerInfo(bad); ok {
+			t.Errorf("parsed %q", bad)
+		}
+	}
+}
+
+func TestCapabilitiesReportDockerEngine(t *testing.T) {
+	now := time.Now()
+	probes := 0
+	up := true
+	c := &Capabilities{
+		loadConfig: func() (*Config, error) { return nil, os.ErrNotExist },
+		dockerProbe: func(context.Context) (DockerEngine, bool) {
+			probes++
+			return DockerEngine{CPUs: 4, MemoryMB: 3431}, up
+		},
+		now: func() time.Time { return now },
+	}
+	got := c.Collect(context.Background())
+	want := map[string]any{"ncpu": 4, "mem_total_mb": int64(3431)}
+	if !reflect.DeepEqual(got["docker"], want) {
+		t.Fatalf("got %#v", got)
+	}
+	c.Collect(context.Background())
+	if probes != 1 {
+		t.Fatalf("docker probed %d times; must be cached", probes)
+	}
+	// Docker stopped: no section, and the next heartbeat probes again.
+	now = now.Add(2 * dockerTTL)
+	up = false
+	if got := c.Collect(context.Background()); got["docker"] != nil {
+		t.Fatalf("got %#v", got)
+	}
+	c.Collect(context.Background())
+	if probes != 3 {
+		t.Fatalf("failed probe cached (%d probes)", probes)
 	}
 }
