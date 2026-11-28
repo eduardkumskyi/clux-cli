@@ -39,3 +39,77 @@ func TestStartPassesSidecarSecret(t *testing.T) {
 		t.Fatalf("image must stay the last argument: %s", line)
 	}
 }
+
+// fakeStartDocker records every docker call and answers like a healthy
+// daemon.
+func fakeStartDocker(t *testing.T) *[]string {
+	t.Helper()
+	var calls []string
+	orig := runDocker
+	t.Cleanup(func() { runDocker = orig })
+	runDocker = func(ctx context.Context, args ...string) (string, error) {
+		calls = append(calls, strings.Join(args, " "))
+		switch args[0] {
+		case "run":
+			return "0123456789abcdef0123\n", nil
+		case "inspect":
+			return "true\n", nil
+		case "port":
+			return "127.0.0.1:34567\n", nil
+		}
+		return "", nil
+	}
+	return &calls
+}
+
+func startOne(t *testing.T) {
+	t.Helper()
+	if _, err := Start(context.Background(), StartRequest{
+		ContainerName: "clux-ws-1", VolumeName: "clux-ws-1-data", Image: "img",
+		CPULimit: 1, MemoryLimitMB: 512, SidecarContainerPort: 9100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestStartRunsPrivilegedLikeTheCloud: the sidecar's inner dockerd needs a
+// privileged container with its own cgroup namespace (same as the cloud
+// workspace), and the flags must come before the image.
+func TestStartRunsPrivilegedLikeTheCloud(t *testing.T) {
+	calls := fakeStartDocker(t)
+	startOne(t)
+	var line string
+	for _, c := range *calls {
+		if strings.HasPrefix(c, "run -d ") {
+			line = c
+		}
+	}
+	for _, want := range []string{" --privileged ", " --cgroupns private ", " -v clux-ws-1-data:/workspace ", " --cpus 1 ", " --memory 512m "} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("docker run lacks %q: %s", want, line)
+		}
+	}
+	if !strings.HasSuffix(line, " img") {
+		t.Fatalf("the image must stay the last argument: %s", line)
+	}
+}
+
+// TestStartRecreatesAnOldContainer: a container left by an older CLI
+// (unprivileged) is removed and run again with the new flags on the next
+// start, never reused.
+func TestStartRecreatesAnOldContainer(t *testing.T) {
+	calls := fakeStartDocker(t)
+	startOne(t)
+	rm, run := -1, -1
+	for i, c := range *calls {
+		if c == "rm -f clux-ws-1" && rm < 0 {
+			rm = i
+		}
+		if strings.HasPrefix(c, "run -d ") {
+			run = i
+		}
+	}
+	if rm < 0 || run < 0 || rm > run {
+		t.Fatalf("expected rm -f of the old container before docker run: %v", *calls)
+	}
+}

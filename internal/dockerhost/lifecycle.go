@@ -3,6 +3,14 @@
 // (backend/apps/workspaces/services/byoc_provider.go): the generic
 // container launcher that runs on the host machine contributing compute.
 //
+// Privileges, explicitly: a workspace container runs --privileged, exactly
+// like the cloud workspace's sidecar (the backend's workspace_user_data.sh.tpl
+// / aws_provider.py), because the sidecar starts its own dockerd for the
+// user's containers and Docker-in-Docker needs it (mounts, namespaces,
+// cgroups, iptables). That is not a sandbox: on Docker Desktop (macOS,
+// Windows) it is confined to Docker Desktop's Linux VM; on a Linux host it is
+// root-equivalent on the host. See SECURITY.md.
+//
 // Isolation scope, explicitly: every container is attached to a dedicated
 // bridge network (sandboxNetwork) rather than Docker's default bridge, so
 // sandboxes can't casually reach other containers running on this host
@@ -70,6 +78,27 @@ func lockContainer(ctx context.Context, name string) (func(), error) {
 // container is attached to. See the package doc comment for exactly what
 // isolation this does (and does not) provide.
 const sandboxNetwork = "clux-sandbox"
+
+// workspacePrivilegeArgs are what the sidecar's inner dockerd needs, the
+// same the cloud workspace gets (see the package doc):
+//
+//   - --privileged: CAP_SYS_ADMIN and the rest, all devices, no seccomp or
+//     AppArmor profile. Without it the sidecar skips Docker ("Docker isn't
+//     available in this workspace").
+//   - --cgroupns=private: the container sees only its own cgroup subtree
+//     (the default on cgroup v2 hosts, what the cloud gets). The sidecar
+//     moves every process of its cgroup root into init/ before dockerd
+//     starts (nest-cgroups.sh); with the host's cgroup namespace (cgroup v1
+//     hosts, or default-cgroupns-mode=host in daemon.json) that root would
+//     be the host's.
+//
+// The inner Docker data-root is /workspace/.docker-data, on the workspace's
+// named volume (a real ext4/xfs file system in Docker Desktop's VM or on the
+// Linux host), so overlay2 works there; the sidecar falls back to
+// fuse-overlayfs/vfs on its own when it doesn't. Start recreates the
+// container on every workspace.start, so a container created by an older CLI
+// without these flags gets them on its next start.
+var workspacePrivilegeArgs = []string{"--privileged", "--cgroupns", "private"}
 
 // startPollAttempts/startPollInterval bound how long Start waits for a
 // freshly-`docker run -d`'d container to report itself Running before
@@ -156,11 +185,14 @@ func Start(ctx context.Context, req StartRequest) (StartResult, error) {
 		"run", "-d",
 		"--name", req.ContainerName,
 		"--network", sandboxNetwork,
+	}
+	args = append(args, workspacePrivilegeArgs...)
+	args = append(args,
 		"--cpus", formatFloat(req.CPULimit),
 		"--memory", fmt.Sprintf("%dm", req.MemoryLimitMB),
 		"-p", fmt.Sprintf("127.0.0.1::%d", req.SidecarContainerPort),
 		"-v", fmt.Sprintf("%s:/workspace", req.VolumeName),
-	}
+	)
 	if req.GithubCloneURL != "" {
 		args = append(args, "-e", "GITHUB_CLONE_URL="+req.GithubCloneURL)
 	}

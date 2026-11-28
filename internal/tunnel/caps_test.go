@@ -62,6 +62,17 @@ func TestRegisterCarriesCapabilities(t *testing.T) {
 	}
 }
 
+func TestFeaturesAdvertiseDockerInDocker(t *testing.T) {
+	// The backend tells a host whose container workspaces run privileged
+	// (Docker works inside) from an older one by this flag.
+	for _, f := range Features {
+		if f == "docker_in_docker" {
+			return
+		}
+	}
+	t.Fatalf("docker_in_docker missing from %v", Features)
+}
+
 func TestHeartbeatCapabilitiesCarryFeatures(t *testing.T) {
 	hb := heartbeatFrame(sysinfo.Info{}, "1", map[string]any{"runtimes": []string{"docker"}})
 	c, _ := hb["capabilities"].(map[string]any)
