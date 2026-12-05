@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -227,6 +228,12 @@ func (l *limitWriter) Write(p []byte) (int, error) {
 // inside dest are written; anything else (absolute or escaping paths,
 // hard links, devices) is refused or skipped.
 //
+// Archive names and link targets are slash paths whatever the host OS, so
+// they are checked with path (not filepath) semantics and only turned into
+// OS paths to touch the disk: "/x", "C:/x", "\x" or "a\..\.." are refused
+// everywhere, not only where the host's filepath happens to see them as
+// absolute or as separators.
+//
 // Symlinks are checked against what is really on disk, not only
 // lexically: nothing is written under an existing symlink, a regular file
 // replaces (never writes through) a symlink at its path, a link's target
@@ -241,7 +248,8 @@ func extractTarGz(r io.Reader, dest string, mapName func(string) (string, bool))
 	defer gz.Close()
 	tr := tar.NewReader(gz)
 	var written int64
-	claimed := map[string]bool{} // paths earlier link targets resolve through
+	claimed := map[string]bool{} // slash paths earlier link targets resolve through
+	onDisk := func(rel string) string { return filepath.Join(dest, filepath.FromSlash(rel)) }
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -250,15 +258,18 @@ func extractTarGz(r io.Reader, dest string, mapName func(string) (string, bool))
 		if err != nil {
 			return err
 		}
-		rel, ok := mapName(hdr.Name)
+		name, ok := mapName(hdr.Name)
 		if !ok {
 			continue
 		}
-		rel = filepath.Clean(strings.TrimSuffix(rel, "/"))
-		if !filepath.IsLocal(rel) {
-			return fmt.Errorf("archive entry %q escapes the install dir", hdr.Name)
+		rel, err := archivePath(name)
+		if err != nil {
+			return fmt.Errorf("archive entry %q: %w", hdr.Name, err)
 		}
-		target := filepath.Join(dest, rel)
+		if rel == "." {
+			continue
+		}
+		target := onDisk(rel)
 		if err := noSymlinkParents(dest, rel); err != nil {
 			return err
 		}
@@ -299,35 +310,30 @@ func extractTarGz(r io.Reader, dest string, mapName func(string) (string, bool))
 			if claimed[rel] {
 				return fmt.Errorf("archive symlink %q would redirect an earlier link's target", rel)
 			}
-			if filepath.IsAbs(hdr.Linkname) {
-				return fmt.Errorf("archive symlink %q -> %q escapes the install dir", hdr.Name, hdr.Linkname)
-			}
-			resolved := filepath.Join(filepath.Dir(rel), hdr.Linkname)
-			if !filepath.IsLocal(resolved) {
-				return fmt.Errorf("archive symlink %q -> %q escapes the install dir", hdr.Name, hdr.Linkname)
+			link := hdr.Linkname
+			if link == "" || strings.HasPrefix(link, "/") || strings.ContainsAny(link, `\:`) {
+				return fmt.Errorf("archive symlink %q -> %q escapes the install dir", hdr.Name, link)
 			}
 			// Walk the target step by step, as the kernel will (not the
-			// cleaned path: "x/.." goes through x): every path it passes
-			// must be real (or not exist yet), and stays claimed for the
-			// rest of the archive.
+			// cleaned path: "x/.." goes through x): it may not climb out of
+			// dest, every path it passes must be real (or not exist yet),
+			// and those stay claimed for the rest of the archive.
 			var stack []string
-			walk := strings.Split(filepath.Dir(rel), string(filepath.Separator))
-			walk = append(walk, strings.Split(filepath.FromSlash(hdr.Linkname), string(filepath.Separator))...)
-			for _, part := range walk {
+			for _, part := range append(strings.Split(path.Dir(rel), "/"), strings.Split(link, "/")...) {
 				switch part {
 				case "", ".":
 					continue
 				case "..":
 					if len(stack) == 0 {
-						return fmt.Errorf("archive symlink %q -> %q escapes the install dir", hdr.Name, hdr.Linkname)
+						return fmt.Errorf("archive symlink %q -> %q escapes the install dir", hdr.Name, link)
 					}
 					stack = stack[:len(stack)-1]
 					continue
 				}
 				stack = append(stack, part)
-				p := filepath.Join(stack...)
-				if p != rel && isSymlink(filepath.Join(dest, p)) {
-					return fmt.Errorf("archive symlink %q -> %q points through another symlink", hdr.Name, hdr.Linkname)
+				p := strings.Join(stack, "/")
+				if p != rel && isSymlink(onDisk(p)) {
+					return fmt.Errorf("archive symlink %q -> %q points through another symlink", hdr.Name, link)
 				}
 				claimed[p] = true
 			}
@@ -342,7 +348,7 @@ func extractTarGz(r io.Reader, dest string, mapName func(string) (string, bool))
 					return err
 				}
 			}
-			if err := os.Symlink(hdr.Linkname, target); err != nil {
+			if err := os.Symlink(filepath.FromSlash(link), target); err != nil {
 				return err
 			}
 		default:
@@ -351,15 +357,34 @@ func extractTarGz(r io.Reader, dest string, mapName func(string) (string, bool))
 	}
 }
 
+// archivePath validates an archive entry name (a slash path) and cleans
+// it: relative, never above its root, no backslash (a separator on
+// Windows) and no colon (a drive or stream name on Windows).
+func archivePath(name string) (string, error) {
+	name = strings.TrimSuffix(name, "/")
+	if name == "" {
+		return ".", nil
+	}
+	if strings.HasPrefix(name, "/") || strings.ContainsAny(name, `\:`) {
+		return "", errors.New("absolute or not a plain relative path")
+	}
+	p := path.Clean(name)
+	if p == ".." || strings.HasPrefix(p, "../") {
+		return "", errors.New("escapes the install dir")
+	}
+	return p, nil
+}
+
 func isSymlink(p string) bool {
 	fi, err := os.Lstat(p)
 	return err == nil && fi.Mode()&os.ModeSymlink != 0
 }
 
-// noSymlinkParents refuses an entry under a symlink an earlier entry made.
+// noSymlinkParents refuses an entry (slash path rel) under a symlink an
+// earlier entry made.
 func noSymlinkParents(dest, rel string) error {
 	dir := dest
-	for _, p := range strings.Split(filepath.Dir(rel), string(filepath.Separator)) {
+	for _, p := range strings.Split(path.Dir(rel), "/") {
 		if p == "." || p == "" {
 			continue
 		}

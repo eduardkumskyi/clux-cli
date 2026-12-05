@@ -147,6 +147,43 @@ func TestExtractRefusesEscapes(t *testing.T) {
 	}
 }
 
+// Archive paths are slash paths whatever the host: absolute, drive,
+// backslash and climbing names and link targets are refused by the path
+// check itself on every OS (before anything touches the disk), not left to
+// how the host's filepath parses them.
+func TestExtractRefusesHostSpecificPaths(t *testing.T) {
+	cases := map[string]tar.Header{
+		"slash root":          {Name: "/evil", Typeflag: tar.TypeReg, Mode: 0o644},
+		"backslash root":      {Name: `\evil`, Typeflag: tar.TypeReg, Mode: 0o644},
+		"backslash dotdot":    {Name: `..\evil`, Typeflag: tar.TypeReg, Mode: 0o644},
+		"inner backslash":     {Name: `a\..\..\evil`, Typeflag: tar.TypeReg, Mode: 0o644},
+		"drive":               {Name: "C:/evil", Typeflag: tar.TypeReg, Mode: 0o644},
+		"clean to dotdot":     {Name: "a/../../evil", Typeflag: tar.TypeReg, Mode: 0o644},
+		"link slash root":     {Name: "l", Typeflag: tar.TypeSymlink, Linkname: "/etc"},
+		"link backslash root": {Name: "l", Typeflag: tar.TypeSymlink, Linkname: `\etc`},
+		"link backslash up":   {Name: "l", Typeflag: tar.TypeSymlink, Linkname: `..\..\etc`},
+		"link drive":          {Name: "l", Typeflag: tar.TypeSymlink, Linkname: `C:\Windows`},
+		"link unc":            {Name: "l", Typeflag: tar.TypeSymlink, Linkname: `\\server\share`},
+		"link climbs":         {Name: "a/l", Typeflag: tar.TypeSymlink, Linkname: "../../etc"},
+	}
+	for name, h := range cases {
+		dir := t.TempDir()
+		dest := filepath.Join(dir, "dest")
+		err := extractTarGz(bytes.NewReader(tarGz(t, []tar.Header{h}, nil)), dest, func(n string) (string, bool) { return n, true })
+		if err == nil || !(strings.Contains(err.Error(), "escapes") || strings.Contains(err.Error(), "absolute")) {
+			t.Errorf("%s: err = %v", name, err)
+		}
+		if entries, _ := os.ReadDir(dir); len(entries) > 1 {
+			t.Errorf("%s: wrote %v", name, entries)
+		}
+	}
+	for in, want := range map[string]string{"a/./b/": "a/b", "./x": "x", "a/../b": "b", "": ".", "./": "."} {
+		if got, err := archivePath(in); err != nil || got != want {
+			t.Errorf("archivePath(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+}
+
 // A regular file at a path where a symlink was replaces the link; it never
 // writes through it.
 func TestExtractFileReplacesLink(t *testing.T) {
@@ -160,7 +197,7 @@ func TestExtractFileReplacesLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(outside, filepath.Join(dest, "f")); err != nil { // e.g. left by a crashed run
-		t.Fatal(err)
+		t.Skipf("cannot create symlinks here: %v", err) // Windows without the privilege
 	}
 	arc := tarGz(t, []tar.Header{{Name: "f", Typeflag: tar.TypeReg, Mode: 0o644}}, map[string]string{"f": "new"})
 	if err := extractTarGz(bytes.NewReader(arc), dest, func(n string) (string, bool) { return n, true }); err != nil {
