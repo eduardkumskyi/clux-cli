@@ -27,14 +27,22 @@ func (st Status) Line() string {
 }
 
 // Detect finds the engine Ensure would use, without starting or installing
-// anything, in the same order.
+// anything, by the same rules (a chosen managed engine stays the engine
+// even when stopped and another one answers).
 func (s *Setup) Detect(ctx context.Context) Status {
-	key, managed := s.installedKey()
-	if managed {
-		e := s.managedEndpoint(key)
-		if i, st, _ := s.probe(ctx, e); st == stateOK {
+	if s.goos == "darwin" && s.managedChosen() {
+		e := s.managedEndpointOrNone()
+		i, st, err := s.probe(ctx, e)
+		if st == stateOK {
 			return Status{Kind: KindManaged, Installed: true, Running: true, Detail: i.String(), Endpoint: e}
 		}
+		why := "VM stopped"
+		if _, ok := s.installedKey(); !ok {
+			why = "binaries missing; `clux engine start` reinstalls them"
+		} else if err != nil && s.exists(s.socket()) {
+			why = err.Error()
+		}
+		return Status{Kind: KindManaged, Installed: true, Detail: why, Endpoint: e}
 	}
 	sys := s.systemEndpoint()
 	i, st, err := s.probe(ctx, sys)
@@ -46,16 +54,13 @@ func (s *Setup) Detect(ctx context.Context) Status {
 	if err != nil {
 		why = err.Error()
 	}
-	if managed {
-		return Status{Kind: KindManaged, Installed: true, Detail: "VM stopped", Endpoint: s.managedEndpoint(key)}
-	}
 	switch s.goos {
 	case "darwin":
 		if a := s.desktopApp(sys); a != nil {
 			return Status{Kind: a.kind, Installed: true, Detail: why, Endpoint: Endpoint{Kind: a.kind, Docker: a.docker}}
 		}
 	case "linux":
-		if s.dockerdInstalled() {
+		if s.dockerdInstalled() || s.desktopLinuxInstalled() || s.snapDocker(ctx) {
 			if st == statePermission {
 				why = "this user may not use the Docker socket (not in the docker group yet): " + why
 			}

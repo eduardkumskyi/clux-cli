@@ -168,6 +168,11 @@ func Start(ctx context.Context, req StartRequest) (StartResult, error) {
 	}
 	defer unlock()
 
+	if EnsureEngine != nil {
+		if err := EnsureEngine(ctx); err != nil {
+			return StartResult{}, err
+		}
+	}
 	if err := EnsureNetwork(ctx); err != nil {
 		return StartResult{}, err
 	}
@@ -524,6 +529,11 @@ func dockerVerb(args []string) string {
 	}
 	return args[0]
 }
+
+// EnsureEngine, when set (`clux host start`: engine.Keeper.Ensure), runs
+// before every Start, so a Docker engine that died since the host started
+// (the managed VM, a quit Docker Desktop) is brought back first.
+var EnsureEngine func(ctx context.Context) error
 
 // runDocker and runDockerAnonymous are variables so tests can substitute a
 // fake docker.

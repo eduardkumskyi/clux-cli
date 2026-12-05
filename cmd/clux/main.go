@@ -112,8 +112,8 @@ commands:
   host stop                                   stop the background service (and keep it from starting at login)
   host status                                 background service, connected host, backend, native runtime
   host logs [-f] [-n N]                       print (or follow) ~/.clux/logs/host.log
-  engine status|start|stop                    the Docker engine container workspaces run on
-                                              (start sets one up if needed; stop: clux-managed only)
+  engine status|start|stop|reset              the Docker engine container workspaces run on
+                                              (start sets one up if needed; stop/reset: clux-managed only)
   native install [--owner <user>] [--slots N] (macOS, root) set up the native runtime for iOS/Xcode workspaces
   native uninstall [--purge]                  (macOS, root) remove the native runtime
   native status                               show the native runtime's state

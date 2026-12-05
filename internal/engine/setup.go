@@ -1,8 +1,10 @@
 package engine
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,15 +23,17 @@ import (
 
 // Options configure a Setup; the zero value is a quiet, non-interactive one.
 type Options struct {
-	Interactive bool // stdin and stdout are terminals: may install, may sudo
+	Interactive bool // stdin and stdout are terminals: may ask, may sudo
 	Disabled    bool // --no-engine-setup / CLUX_NO_ENGINE_SETUP
 	// Out receives the output of the commands Setup runs (colima, sudo,
-	// the Docker install script); nil discards it.
+	// the Docker install script) and its questions; nil discards it.
 	Out io.Writer
+	// In answers questions (interactive only); nil is os.Stdin.
+	In io.Reader
 	// Logf receives the progress lines ("Downloading ...", "ready").
 	Logf func(string, ...any)
 	// BeforeReexec runs right before the process is replaced by itself
-	// under `sg docker` (Linux): flush logs, release locks.
+	// under `sg docker` (Linux): flush logs.
 	BeforeReexec func()
 }
 
@@ -48,13 +52,19 @@ const windowsHint = "Docker engine not available: install Docker Desktop with th
 const reexecEnv = "CLUX_ENGINE_REEXEC"
 
 // Wait limits: Docker Desktop and the managed VM can take a while after
-// their start command returns (first start of Desktop, VM boot).
+// their start command returns (first start of Desktop, VM boot); a Linux
+// daemon may still be starting while a service starts at boot.
 const (
 	appWait     = 2 * time.Minute
 	managedWait = 2 * time.Minute
 	linuxWait   = 30 * time.Second
+	bootWait    = 90 * time.Second
 	pollEvery   = 2 * time.Second
 	colimaLimit = 20 * time.Minute // first start downloads the VM image
+	// cancelGrace: on Ctrl+C a command gets SIGINT and this long to stop
+	// (colima stops its VM start cleanly, sudo forwards it to the script)
+	// before it is killed.
+	cancelGrace = 30 * time.Second
 )
 
 // cmdSpec is one external command; env is added to the process
@@ -67,8 +77,17 @@ type cmdSpec struct {
 
 func (c cmdSpec) String() string { return strings.TrimSpace(c.name + " " + strings.Join(c.args, " ")) }
 
+// groupInfo is the user's standing in a group.
+type groupInfo struct {
+	inDB      bool   // member by the user database (/etc/group)
+	inProcess bool   // this process has the group
+	user      string // login name
+	primary   string // the user's primary group name
+}
+
 // Setup finds, starts or installs the Docker engine. Every command,
-// download and probe goes through a field, so tests run it on fakes.
+// download, probe, clock and question goes through a field, so tests run
+// it on fakes.
 type Setup struct {
 	goos, arch   string
 	euid         int
@@ -78,8 +97,10 @@ type Setup struct {
 	key          string
 	assets       map[string][]asset
 	out          io.Writer
+	in           *bufio.Reader
 	logf         func(string, ...any)
 	beforeReexec func()
+	reexecLevel  int
 
 	// run captures a command's output (probes, quick commands).
 	run func(ctx context.Context, c cmdSpec) ([]byte, error)
@@ -90,23 +111,26 @@ type Setup struct {
 	exists   func(string) bool
 	// download writes url's body to w.
 	download func(ctx context.Context, url string, w io.Writer) error
+	now      func() time.Time
 	sleep    func(ctx context.Context, d time.Duration) bool
 	getenv   func(string) string
 	home     string
 	numCPU   int
 	memMB    func() (int64, error)
-	// group reports whether the user is in the group by the user database
-	// (/etc/group) and whether this process has it.
-	group  func(name string) (inDB, inProcess bool, username string, err error)
-	self   func() (string, error)
-	args   []string // this process's arguments, for re-exec
-	reexec func(argv0 string, argv, env []string) error
-	tmpDir string
+	group    func(name string) (groupInfo, error)
+	self     func() (string, error)
+	args     []string // this process's arguments, for re-exec
+	reexec   func(argv0 string, argv, env []string) error
+	tmpDir   string
 }
 
 // New wires the real system.
 func New(o Options) *Setup {
 	home, _ := os.UserHomeDir()
+	in := o.In
+	if in == nil {
+		in = os.Stdin
+	}
 	s := &Setup{
 		goos:         runtime.GOOS,
 		arch:         hostArch(),
@@ -117,10 +141,13 @@ func New(o Options) *Setup {
 		key:          installKey,
 		assets:       pinnedAssets,
 		out:          o.Out,
+		in:           bufio.NewReader(in),
 		logf:         o.Logf,
 		beforeReexec: o.BeforeReexec,
+		reexecLevel:  reexecLevel,
 		lookPath:     exec.LookPath,
 		exists:       func(p string) bool { _, err := os.Stat(p); return err == nil },
+		now:          time.Now,
 		getenv:       os.Getenv,
 		home:         home,
 		numCPU:       runtime.NumCPU(),
@@ -141,10 +168,7 @@ func New(o Options) *Setup {
 	}
 	s.run = runCaptured
 	s.stream = func(ctx context.Context, c cmdSpec) error {
-		cmd := exec.CommandContext(ctx, c.name, c.args...)
-		if len(c.env) > 0 {
-			cmd.Env = append(os.Environ(), c.env...)
-		}
+		cmd := command(ctx, c)
 		if s.interactive {
 			cmd.Stdin = os.Stdin
 		}
@@ -165,12 +189,21 @@ func New(o Options) *Setup {
 	return s
 }
 
-func runCaptured(ctx context.Context, c cmdSpec) ([]byte, error) {
+// command is exec.CommandContext that, when ctx ends, interrupts instead
+// of killing: SIGKILL in the middle of `colima start` or Docker's install
+// script leaves a half-made VM or a half-configured package manager.
+func command(ctx context.Context, c cmdSpec) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, c.name, c.args...)
 	if len(c.env) > 0 {
 		cmd.Env = append(os.Environ(), c.env...)
 	}
-	return cmd.CombinedOutput()
+	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
+	cmd.WaitDelay = cancelGrace
+	return cmd
+}
+
+func runCaptured(ctx context.Context, c cmdSpec) ([]byte, error) {
+	return command(ctx, c).CombinedOutput()
 }
 
 func httpDownload(ctx context.Context, url string, w io.Writer) error {
@@ -201,36 +234,69 @@ func selfPath() (string, error) {
 	return p, nil
 }
 
-func userGroup(name string) (inDB, inProcess bool, username string, err error) {
+func userGroup(name string) (groupInfo, error) {
 	u, err := user.Current()
 	if err != nil {
-		return false, false, "", err
+		return groupInfo{}, err
+	}
+	gi := groupInfo{user: u.Username}
+	if pg, err := user.LookupGroupId(u.Gid); err == nil {
+		gi.primary = pg.Name
 	}
 	g, err := user.LookupGroup(name)
 	if err != nil {
-		return false, false, u.Username, err
+		return gi, err
 	}
 	ids, err := u.GroupIds()
 	if err != nil {
-		return false, false, u.Username, err
+		return gi, err
 	}
 	for _, id := range ids {
 		if id == g.Gid {
-			inDB = true
+			gi.inDB = true
 		}
 	}
 	gid, _ := strconv.Atoi(g.Gid)
 	if os.Getegid() == gid {
-		inProcess = true
+		gi.inProcess = true
 	}
 	if gs, err := os.Getgroups(); err == nil {
 		for _, x := range gs {
 			if x == gid {
-				inProcess = true
+				gi.inProcess = true
 			}
 		}
 	}
-	return inDB, inProcess, u.Username, nil
+	return gi, nil
+}
+
+// confirm asks a [Y/n] question on the terminal; no answer (EOF) is no.
+func (s *Setup) confirm(question string, defaultYes bool) bool {
+	hint := "[Y/n]"
+	if !defaultYes {
+		hint = "[y/N]"
+	}
+	fmt.Fprintf(s.out, "%s %s ", question, hint)
+	for {
+		line, err := s.in.ReadString('\n')
+		switch strings.ToLower(strings.TrimSpace(line)) {
+		case "y", "yes":
+			return true
+		case "n", "no":
+			return false
+		case "":
+			if err != nil {
+				fmt.Fprintln(s.out)
+				return false
+			}
+			return defaultYes
+		}
+		if err != nil {
+			fmt.Fprintln(s.out)
+			return false
+		}
+		fmt.Fprint(s.out, "Please answer y or n: ")
+	}
 }
 
 // info is what a probe learns from `docker info`.
@@ -284,19 +350,15 @@ func (s *Setup) probe(ctx context.Context, e Endpoint) (info, state, error) {
 	}
 	// Output is combined: daemon warnings ("WARNING: No swap limit
 	// support") can come before or after the formatted line.
-	var f []string
-	for _, line := range strings.Split(string(out), "\n") {
-		if parts := strings.Split(strings.TrimSpace(line), "|"); len(parts) == 4 {
-			f = parts
-			break
-		}
-	}
 	i := info{}
-	if len(f) == 4 {
-		i.OS, i.Version = f[0], f[1]
-		i.CPUs, _ = strconv.Atoi(f[2])
-		if b, err := strconv.ParseInt(f[3], 10, 64); err == nil {
-			i.MemoryMB = b / (1024 * 1024)
+	for _, line := range strings.Split(string(out), "\n") {
+		if f := strings.Split(strings.TrimSpace(line), "|"); len(f) == 4 {
+			i.OS, i.Version = f[0], f[1]
+			i.CPUs, _ = strconv.Atoi(f[2])
+			if b, err := strconv.ParseInt(f[3], 10, 64); err == nil {
+				i.MemoryMB = b / (1024 * 1024)
+			}
+			break
 		}
 	}
 	return i, stateOK, nil
@@ -310,20 +372,19 @@ func lastLine(s string) string {
 	return s
 }
 
-// waitReady polls e until it answers or limit passes.
+// waitReady polls e until it answers, refuses this user, or limit has
+// passed (elapsed time: a hanging probe counts against the limit too).
 func (s *Setup) waitReady(ctx context.Context, e Endpoint, limit time.Duration) (info, state, error) {
-	var (
-		i   info
-		st  state
-		err error
-	)
-	for n := 0; ; n++ {
-		i, st, err = s.probe(ctx, e)
-		if st != stateDown || time.Duration(n)*pollEvery >= limit {
+	deadline := s.now().Add(limit)
+	pctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	for {
+		i, st, err := s.probe(pctx, e)
+		if st != stateDown || !s.now().Before(deadline) || pctx.Err() != nil {
 			return i, st, err
 		}
-		if !s.sleep(ctx, pollEvery) {
-			return i, st, ctx.Err()
+		if !s.sleep(pctx, pollEvery) {
+			return i, st, err
 		}
 	}
 }
@@ -362,13 +423,17 @@ func (s *Setup) systemEndpoint() Endpoint {
 
 // Ensure returns a working endpoint, starting or installing an engine as
 // described in the package doc. On error the returned endpoint is still
-// the best guess (the system docker) for the caller to Use.
+// the one to Use (the managed engine once chosen, else the system docker).
 func (s *Setup) Ensure(ctx context.Context) (Endpoint, error) {
-	if key, ok := s.installedKey(); ok {
-		e := s.managedEndpoint(key)
-		if _, st, _ := s.probe(ctx, e); st == stateOK {
+	if s.goos == "darwin" && s.managedChosen() {
+		if s.disabled {
+			e := s.managedEndpointOrNone()
+			if _, st, err := s.probe(ctx, e); st != stateOK {
+				return e, &HintError{Msg: fmt.Sprintf("the clux Docker engine is not running (%v); engine setup is off (--no-engine-setup / %s): start it with `clux engine start`", err, EnvDisable)}
+			}
 			return e, nil
 		}
+		return s.ensureManaged(ctx)
 	}
 	sys := s.systemEndpoint()
 	i, st, err := s.probe(ctx, sys)
@@ -383,11 +448,21 @@ func (s *Setup) Ensure(ctx context.Context) (Endpoint, error) {
 	case "darwin":
 		return s.ensureMac(ctx, sys)
 	case "linux":
-		return s.ensureLinux(ctx, sys, st)
+		return s.ensureLinux(ctx, sys, st, err)
 	case "windows":
 		return sys, &HintError{Msg: windowsHint}
 	}
 	return sys, &HintError{Msg: fmt.Sprintf("Docker engine not reachable (%v); automatic setup is not available on %s, install Docker yourself", err, s.goos)}
+}
+
+// managedEndpointOrNone is the managed endpoint of the best install, or of
+// the pinned one when the binaries are gone (the VM is still there).
+func (s *Setup) managedEndpointOrNone() Endpoint {
+	key, ok := s.installedKey()
+	if !ok {
+		key = s.key
+	}
+	return s.managedEndpoint(key)
 }
 
 // say is a progress line.
@@ -441,18 +516,8 @@ func (s *Setup) desktopApp(sys Endpoint) *app {
 	return a
 }
 
+// ensureMac: no managed engine yet (see managedChosen).
 func (s *Setup) ensureMac(ctx context.Context, sys Endpoint) (Endpoint, error) {
-	if key, ok := s.installedKey(); ok {
-		if key != s.key && s.interactive {
-			// A newer pinned set: install it next to the old one (the VM is kept).
-			if nk, err := s.installManaged(ctx); err == nil {
-				key = nk
-			} else {
-				s.say("Could not update the clux Docker engine (%v); starting the installed one", err)
-			}
-		}
-		return s.startManaged(ctx, key)
-	}
 	if a := s.desktopApp(sys); a != nil {
 		return s.startApp(ctx, *a)
 	}
@@ -465,6 +530,32 @@ func (s *Setup) ensureMac(ctx context.Context, sys Endpoint) (Endpoint, error) {
 	key, err := s.installManaged(ctx)
 	if err != nil {
 		return sys, err
+	}
+	return s.startManaged(ctx, key)
+}
+
+// ensureManaged keeps using the managed engine: running, it is used as is;
+// stopped, it is started (even when another engine answers).
+func (s *Setup) ensureManaged(ctx context.Context) (Endpoint, error) {
+	key, ok := s.installedKey()
+	if ok {
+		if _, st, _ := s.probe(ctx, s.managedEndpoint(key)); st == stateOK {
+			return s.managedEndpoint(key), nil
+		}
+	}
+	if (!ok || key != s.key) && s.interactive {
+		// Binaries missing (the VM is kept) or a newer pinned set: install
+		// it next to the old one.
+		if nk, err := s.installManaged(ctx); err == nil {
+			key, ok = nk, true
+		} else if ok {
+			s.say("Could not update the clux Docker engine (%v); starting the installed one", err)
+		} else {
+			return s.managedEndpoint(s.key), err
+		}
+	}
+	if !ok {
+		return s.managedEndpoint(s.key), &HintError{Msg: NeedTerminal}
 	}
 	return s.startManaged(ctx, key)
 }
@@ -526,6 +617,8 @@ func vmSize(numCPU int, memMB int64) (cpus, memGiB int) {
 
 const vmDiskGiB = 100 // a sparse file: only what is used takes space
 
+const resetHint = "`clux engine reset` deletes and recreates the VM (workspace volumes inside it are lost)"
+
 func (s *Setup) startManaged(ctx context.Context, key string) (Endpoint, error) {
 	e := s.managedEndpoint(key)
 	for _, d := range []string{s.vmHome(), s.dockerCfg()} {
@@ -533,16 +626,27 @@ func (s *Setup) startManaged(ctx context.Context, key string) (Endpoint, error) 
 			return e, err
 		}
 	}
+	// A VM whose first start never finished (interrupted, crashed) holds
+	// no workspaces yet: recreate it instead of starting a broken one.
+	if s.exists(s.colimaYAML()) && !s.exists(s.vmReady()) {
+		s.say("The clux Docker engine's VM was never fully set up (an earlier first start was interrupted); recreating it...")
+		if err := s.stream(ctx, s.colimaCmd(key, "delete", "--profile", profile, "--force")); err != nil {
+			return e, fmt.Errorf("removing the half-built clux Docker engine VM: %w", err)
+		}
+	}
+	first := !s.exists(s.colimaYAML())
 	args := []string{"start", "--profile", profile, "--activate=false"}
-	if !s.exists(s.colimaYAML()) {
+	if first {
 		memMB, _ := s.memMB()
 		cpus, mem := vmSize(s.numCPU, memMB)
 		args = append(args,
 			"--runtime", "docker",
 			"--vm-type", "vz",
 			"--mount-type", "virtiofs",
-			// Workspaces use named volumes only; nothing of the Mac is shared
-			// with the (privileged) containers.
+			// No host directory in the VM: workspaces use named volumes only,
+			// and their containers are privileged. Colima turns "none" into
+			// a nil mount list, saved as `mounts: null` (an empty list would
+			// mean "mount the home directory"); verifyNoMounts checks it.
 			"--mount", "none",
 			"--cpus", strconv.Itoa(cpus),
 			"--memory", strconv.Itoa(mem),
@@ -555,17 +659,80 @@ func (s *Setup) startManaged(ctx context.Context, key string) (Endpoint, error) 
 	cctx, cancel := context.WithTimeout(ctx, colimaLimit)
 	defer cancel()
 	if err := s.stream(cctx, s.colimaCmd(key, args...)); err != nil {
+		if inst, ierr := s.limaInstance(ctx, key); ierr == nil && inst.Status == "Broken" {
+			return e, fmt.Errorf("starting the clux Docker engine: %w; its VM is broken (%s), %s", err, strings.Join(inst.Errors, "; "), resetHint)
+		}
 		return e, fmt.Errorf("starting the clux Docker engine (colima): %w", err)
+	}
+	if err := s.verifyNoMounts(ctx, key); err != nil {
+		_ = s.stream(ctx, s.colimaCmd(key, "stop", "--profile", profile))
+		return e, err
 	}
 	i, st, err := s.waitReady(ctx, e, managedWait)
 	if st != stateOK {
-		return e, fmt.Errorf("the clux Docker engine started but Docker does not answer: %v", err)
+		return e, fmt.Errorf("the clux Docker engine started but Docker does not answer: %v; if this keeps happening, %s", err, resetHint)
+	}
+	if first {
+		if err := os.WriteFile(s.vmReady(), []byte(key+"\n"), 0o600); err != nil {
+			return e, err
+		}
 	}
 	s.say("Docker engine ready: %s (%s)", KindManaged.Label(), i)
 	if key == s.key {
 		s.pruneOld()
 	}
 	return e, nil
+}
+
+// limaInst is the part of `limactl list --json` clux reads.
+type limaInst struct {
+	Name   string   `json:"name"`
+	Status string   `json:"status"`
+	Errors []string `json:"errors"`
+	Config *struct {
+		Mounts []struct {
+			Location string `json:"location"`
+		} `json:"mounts"`
+	} `json:"config"`
+}
+
+const limaInstance = "colima-" + profile
+
+// limaInstance asks the managed limactl about the VM.
+func (s *Setup) limaInstance(ctx context.Context, key string) (limaInst, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, err := s.run(ctx, cmdSpec{name: s.limactl(key), args: []string{"list", "--json", limaInstance}, env: s.colimaEnv(key)})
+	if err != nil {
+		return limaInst{}, fmt.Errorf("limactl list: %v %s", err, strings.TrimSpace(string(out)))
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		var inst limaInst
+		if json.Unmarshal([]byte(strings.TrimSpace(line)), &inst) == nil && inst.Name == limaInstance {
+			return inst, nil
+		}
+	}
+	return limaInst{}, fmt.Errorf("limactl list: no instance %s", limaInstance)
+}
+
+// verifyNoMounts fails closed: a VM whose mounts cannot be read, or that
+// mounts any host directory, is not used (its containers are privileged).
+func (s *Setup) verifyNoMounts(ctx context.Context, key string) error {
+	inst, err := s.limaInstance(ctx, key)
+	if err != nil {
+		return fmt.Errorf("could not check the clux Docker engine VM's mounts, so it is not used: %w", err)
+	}
+	if inst.Config == nil {
+		return errors.New("could not check the clux Docker engine VM's mounts (no config in limactl's answer), so it is not used")
+	}
+	if len(inst.Config.Mounts) > 0 {
+		var locs []string
+		for _, m := range inst.Config.Mounts {
+			locs = append(locs, m.Location)
+		}
+		return fmt.Errorf("the clux Docker engine VM shares host directories (%s) with its privileged containers; it was stopped and is not used. %s", strings.Join(locs, ", "), resetHint)
+	}
+	return nil
 }
 
 // Stop stops the managed engine's VM (containers stop with it).
@@ -577,188 +744,26 @@ func (s *Setup) Stop(ctx context.Context) error {
 	return s.stream(ctx, s.colimaCmd(key, "stop", "--profile", profile))
 }
 
-// ---- Linux ----
-
-func (s *Setup) dockerdInstalled() bool {
-	if _, err := s.lookPath("dockerd"); err == nil {
-		return true
+// Reset deletes the managed engine's VM after the user confirms; the next
+// start creates a fresh one. Terminal only.
+func (s *Setup) Reset(ctx context.Context) error {
+	key, ok := s.installedKey()
+	if !ok {
+		return errors.New("the clux-managed Docker engine is not installed (clux only resets the engine it manages)")
 	}
-	return s.exists("/usr/bin/dockerd") || s.exists("/usr/sbin/dockerd") || s.exists("/usr/local/bin/dockerd")
-}
-
-// asRoot prefixes sudo unless this process is root.
-func (s *Setup) asRoot(name string, args ...string) (cmdSpec, error) {
-	if s.euid == 0 {
-		return cmdSpec{name: name, args: args}, nil
+	if !s.interactive {
+		return errors.New("`clux engine reset` asks for confirmation: run it in a terminal")
 	}
-	sudo, err := s.lookPath("sudo")
-	if err != nil {
-		return cmdSpec{}, errors.New("sudo is not installed; run `clux host start` as root once to set up Docker")
+	fmt.Fprintln(s.out, "This deletes the clux Docker engine's VM with everything in it: the containers and the volumes of every workspace on this computer (their files are lost). The next `clux host start` creates a fresh VM.")
+	if !s.confirm("Delete the VM?", false) {
+		return errors.New("not deleted")
 	}
-	return cmdSpec{name: sudo, args: append([]string{name}, args...)}, nil
-}
-
-func (s *Setup) ensureLinux(ctx context.Context, sys Endpoint, st state) (Endpoint, error) {
-	root := s.euid == 0
-	if !s.dockerdInstalled() {
-		if !s.interactive {
-			return sys, &HintError{Msg: NeedTerminal}
-		}
-		if err := s.installLinux(ctx); err != nil {
-			return sys, err
-		}
-		sys = s.systemEndpoint()
-		_, st, _ = s.probe(ctx, sys)
+	if err := s.stream(ctx, s.colimaCmd(key, "delete", "--profile", profile, "--force")); err != nil {
+		return fmt.Errorf("deleting the VM: %w", err)
 	}
-	var (
-		i   info
-		err error
-	)
-	if st == stateDown {
-		if !s.interactive && !root {
-			return sys, &HintError{Msg: NeedTerminal}
-		}
-		if err := s.startLinux(ctx); err != nil {
-			return sys, err
-		}
-		i, st, err = s.waitReady(ctx, s.systemEndpoint(), linuxWait)
-		sys = s.systemEndpoint()
-	} else {
-		i, st, err = s.probe(ctx, sys)
-	}
-	if st == statePermission && !root {
-		// Returns only if it could not re-exec.
-		return sys, s.joinDockerGroup(ctx, err)
-	}
-	if st != stateOK {
-		return sys, fmt.Errorf("Docker is installed and was started but does not answer: %v", err)
-	}
-	sys.Kind = kindFromOS(i.OS)
-	s.say("Docker engine ready (%s)", i)
-	return sys, nil
-}
-
-const getDockerURL = "https://get.docker.com"
-
-func (s *Setup) installLinux(ctx context.Context) error {
-	s.say("Docker is not installed. Installing Docker Engine with Docker's official install script (%s), then starting it and letting you use it without sudo. sudo may ask for your password. This usually takes 1-3 minutes.", getDockerURL)
-	f, err := os.CreateTemp(s.tmpDir, "clux-get-docker-*.sh")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	err = s.download(ctx, getDockerURL, f)
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		return fmt.Errorf("downloading Docker's install script: %w", err)
-	}
-	c, err := s.asRoot("sh", f.Name())
-	if err != nil {
-		return err
-	}
-	if err := s.stream(ctx, c); err != nil {
-		return fmt.Errorf("Docker's install script failed: %w (see its output above; https://docs.docker.com/engine/install/ covers this distribution by hand)", err)
-	}
+	_ = os.Remove(s.vmReady())
+	s.say("Deleted the clux Docker engine's VM; `clux engine start` (or `clux host start`) creates a new one")
 	return nil
-}
-
-func (s *Setup) startLinux(ctx context.Context) error {
-	var c cmdSpec
-	var err error
-	if s.exists("/run/systemd/system") {
-		s.say("Docker is installed but not running; starting it and enabling it at boot (systemctl enable --now docker)...")
-		c, err = s.asRoot("systemctl", "enable", "--now", "docker")
-	} else {
-		s.say("Docker is installed but not running; starting it (service docker start)...")
-		c, err = s.asRoot("service", "docker", "start")
-	}
-	if err != nil {
-		return err
-	}
-	if err := s.stream(ctx, c); err != nil {
-		return fmt.Errorf("starting Docker (%s): %w", c, err)
-	}
-	return nil
-}
-
-// joinDockerGroup gives this user the docker socket: adds the user to the
-// docker group (sudo, terminal only), then re-executes this process under
-// `sg docker` so the group applies now, without logging in again. sg needs
-// no password for a group the user is a member of, so a background run
-// whose session predates the group change does the same.
-func (s *Setup) joinDockerGroup(ctx context.Context, cause error) error {
-	inDB, inProc, username, err := s.group("docker")
-	if err != nil {
-		return fmt.Errorf("Docker refuses this user (%v) and the docker group could not be checked: %w", cause, err)
-	}
-	if inProc {
-		return fmt.Errorf("Docker refuses this user although it is in the docker group: %v", cause)
-	}
-	if !inDB {
-		if !s.interactive {
-			return &HintError{Msg: NeedTerminal}
-		}
-		s.say("Adding %s to the docker group, so clux (and you) can use Docker without sudo...", username)
-		c, err := s.asRoot("usermod", "-aG", "docker", username)
-		if err != nil {
-			return err
-		}
-		if err := s.stream(ctx, c); err != nil {
-			return fmt.Errorf("adding %s to the docker group (%s): %w", username, c, err)
-		}
-	}
-	if s.getenv(reexecEnv) == "1" {
-		return &HintError{Msg: "Docker still refuses this user after joining the docker group; log out and back in (or reboot), then run `clux host start` again"}
-	}
-	sg, err := s.lookPath("sg")
-	if err != nil {
-		return &HintError{Msg: "You were added to the docker group; log out and back in (or run `newgrp docker`), then run `clux host start` again"}
-	}
-	self, err := s.self()
-	if err != nil {
-		return fmt.Errorf("locating the clux binary: %w", err)
-	}
-	argv := sgArgv(sg, self, s.args)
-	s.say("Restarting clux with the docker group (no need to log out)...")
-	if s.beforeReexec != nil {
-		s.beforeReexec()
-	}
-	env := append(os.Environ(), reexecEnv+"=1")
-	if err := s.reexec(sg, argv, env); err != nil {
-		return fmt.Errorf("restarting under the docker group: %w; log out and back in, then run `clux host start` again", err)
-	}
-	return nil
-}
-
-// sgArgv is `sg docker -c 'exec <self> <args...>'`: sg runs the command
-// with /bin/sh, so every word is single-quoted; exec leaves no shell
-// behind.
-func sgArgv(sg, self string, args []string) []string {
-	words := make([]string, 0, len(args)+1)
-	for _, a := range append([]string{self}, args...) {
-		words = append(words, shellQuote(a))
-	}
-	return []string{sg, "docker", "-c", "exec " + strings.Join(words, " ")}
-}
-
-// shellQuote quotes s for a POSIX shell.
-func shellQuote(s string) string {
-	if s == "" {
-		return "''"
-	}
-	safe := true
-	for _, c := range s {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("@%+=:,./_-", c)) {
-			safe = false
-			break
-		}
-	}
-	if safe {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // LineWriter turns written output into one logf call per line, for runs

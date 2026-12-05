@@ -82,7 +82,7 @@ Run `clux help` for the full command list.
 | `clux host stop` | none | Stops the background service and removes it, so it does not start at the next login. If a `clux host start` runs in a terminal, says so (stop it with Ctrl+C there). |
 | `clux host status` | none | Local summary (does not dial the backend): background service state and pid, a terminal instance if any, host name/id, backend, CLI version, last connection event from the log, native runtime slots and the workspaces they hold. |
 | `clux host logs` | `-f` (follow, across log rotation)<br>`-n N` (default 100) | Prints the end of `~/.clux/logs/host.log`. |
-| `clux engine status` / `start` / `stop` | none | The Docker engine container workspaces run on. `status`: which engine and whether it runs (exit 1 if none runs). `start`: what `clux host start` does first (start the installed engine, or set one up). `stop`: stops the clux-managed engine's VM (workspace containers stop with it); other engines are left to you. |
+| `clux engine status` / `start` / `stop` / `reset` | none | The Docker engine container workspaces run on. `status`: which engine and whether it runs (exit 1 if none runs). `start`: what `clux host start` does first (start the installed engine, or set one up). `stop`: stops the clux-managed engine's VM (workspace containers stop with it); other engines are left to you. `reset` (terminal, asks first): deletes the clux-managed engine's VM, with the volumes of every workspace in it; the next start creates a fresh one. |
 | `clux native install` | `--owner <user>` (default: the account that ran `sudo`)<br>`--slots N` (agent users = native workspaces that can exist at once; default: keep, 4 at first) | macOS, root. Sets up the native runtime for iOS/Xcode workspaces (see *Native macOS runtime*). Idempotent; re-run it with another `--slots` to grow/shrink the pool. From v0.7.0 on the daemons follow `clux update` by themselves (see *Updates*); an older install needs this once. |
 | `clux native uninstall` | `--purge` (also delete workspace files) | macOS, root. Removes the daemons, pf anchor, config and runtime. Deleting the hidden account needs Full Disk Access; without it the exact commands to finish are printed. |
 | `clux native status` | none | Shows the native runtime's state: account, daemons, pf, Seatbelt self-check, running workspaces. |
@@ -105,7 +105,9 @@ See [`internal/tunnel`](internal/tunnel) for the wire protocol.
 ## Docker engine
 
 Container workspaces run on a Docker engine. `clux host start` makes sure
-one runs before it connects; nothing has to be installed besides the CLI.
+one runs before it connects, and every workspace start checks it again
+(a stopped engine is started; a failing one is retried with backoff);
+nothing has to be installed besides the CLI.
 
 - **Docker already runs** (`docker info` answers): it is used as is.
 - **macOS, Docker Desktop or OrbStack installed but not running:** it is
@@ -118,36 +120,56 @@ one runs before it connects; nothing has to be installed besides the CLI.
   `~/.clux/engine/` (a versioned directory, renamed into place only when
   complete). It runs one Linux VM (Colima profile `clux`, Apple's
   Virtualization framework) with half your CPUs (2-8) and half your memory
-  (2-16 GiB) and a 100 GiB sparse disk; no folder of your Mac is shared with
-  it. The first start downloads a VM image of a few hundred MB (usually 2-5
-  minutes); later starts take under a minute, and every `clux host start`
-  starts the VM if it is stopped. Needs macOS 13 or newer (older: install
-  Docker Desktop). Workspace volumes live in that VM, so once it runs it
-  stays the engine clux uses. The CLI's own docker calls use that engine's
-  docker binary and socket (`~/.clux/engine/vm/clux/docker.sock`); your own
-  `docker` command and `~/.docker` are not touched. `clux engine stop`
-  stops it; deleting `~/.clux/engine` removes it with its workspaces.
-- **Linux, Docker installed but not running:** `sudo systemctl enable --now
-  docker` (`sudo service docker start` without systemd).
-- **Linux, nothing installed:** clux says what it is about to do, then runs
-  Docker's official install script (`https://get.docker.com`, downloaded to
-  a temp file, run with `sudo sh`), starts Docker and adds you to the
-  `docker` group (`sudo usermod -aG docker $USER`). The new group normally
-  needs a new login; instead clux restarts itself under `sg docker` (no
-  password for a group you belong to), so it carries on in the same
-  terminal. Running as root skips sudo and the group. Rootless Docker is not
-  an option: workspaces run privileged (see `SECURITY.md`).
+  (2-16 GiB) and a 100 GiB sparse disk. No folder of your Mac is shared
+  with it (`--mount none`); clux checks that after every start and refuses
+  a VM that mounts anything. The first start downloads a VM image of a few
+  hundred MB (usually 2-5 minutes); later starts take under a minute. Needs
+  macOS 13 or newer (older: install Docker Desktop).
+- **Once the clux-managed engine exists it stays the engine**, started on
+  every `clux host start` if stopped, even when Docker Desktop or another
+  engine is running: workspace volumes live in its VM, and switching engines
+  would hide them. The CLI's own docker calls (and host commands the backend
+  runs) use that engine's docker binary and socket
+  (`~/.clux/engine/vm/clux/docker.sock`); your own `docker` command and
+  `~/.docker` are not touched. A VM whose first start was interrupted is
+  recreated automatically. `clux engine stop` stops the VM; `clux engine
+  reset` deletes it after asking (the volumes of every workspace in it are
+  lost); deleting `~/.clux/engine` removes everything.
+- **Linux, a Docker engine is already there:** it is started, never
+  installed over. `DOCKER_HOST` set: that engine is left to you. Docker
+  Desktop for Linux: `systemctl --user start docker-desktop`. The docker
+  snap: `sudo snap start docker`. Docker Engine: `sudo systemctl enable
+  --now docker` (`sudo service docker start` without systemd). A docker CLI
+  without an engine: clux tells you instead of installing.
+- **Linux, no Docker at all:** clux says what it is about to do and asks
+  `Install Docker Engine now? [Y/n]`; then it runs Docker's official
+  install script (`https://get.docker.com`, downloaded to a temp file, run
+  with `sudo sh`), starts Docker and adds you to the `docker` group (`sudo
+  usermod -aG docker $USER`). The new group normally needs a new login;
+  instead clux restarts itself under it: `sg docker -c 'exec sg <your
+  group> -c "exec clux ..."'` (no password for groups you belong to). The
+  second `sg` makes your own group primary again, so files clux creates are
+  not owned by group `docker`; if a system's `sg` drops the docker group in
+  that step, clux restarts once more with plain `sg docker` (then its new
+  files do get group `docker`). Running as root skips sudo and the group.
+  Rootless Docker is not an option: workspaces run privileged (see
+  `SECURITY.md`).
 - **Windows:** not automatic; install Docker Desktop with the WSL 2 backend.
 
+Ctrl+C during a setup step interrupts it (SIGINT, then 30 s to stop)
+rather than killing it, so a VM start or the install script can clean up.
+
 The background service and other runs without a terminal never prompt and
-never use sudo: they start an installed engine (the clux-managed VM, Docker
-Desktop, OrbStack; on Linux only when running as root) or log `run clux host
-start in a terminal once to set up Docker`. A Linux service started before
-you joined the `docker` group restarts itself under `sg docker` too. If the
-setup fails, the error is logged with a retry hint and the host stays
-online (on a Mac the native runtime may still serve workspaces). Manage
-Docker yourself? Pass `--no-engine-setup` (a background service installed
-by that run gets it too) or set `CLUX_NO_ENGINE_SETUP=1`.
+never use sudo: they start an installed engine (the clux-managed VM,
+Docker Desktop, OrbStack, Docker Desktop for Linux; other Linux engines
+only when running as root), wait up to 90 s for a Linux daemon that is
+still starting at boot, or log one line saying what to run. A Linux
+service started before you joined the `docker` group restarts itself
+under the group too. If the setup fails, the error is logged with a retry
+hint and the host stays online (on a Mac the native runtime may still
+serve workspaces). Manage Docker yourself? Pass `--no-engine-setup` (a
+background service installed by that run gets it too) or set
+`CLUX_NO_ENGINE_SETUP=1`.
 
 ## Background service
 

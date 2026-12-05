@@ -7,13 +7,15 @@ import (
 	"io"
 	"os"
 
+	"github.com/eduardkumskyi/clux-cli/internal/dockerhost"
 	"github.com/eduardkumskyi/clux-cli/internal/engine"
 )
 
 // setupEngine makes sure container workspaces have a Docker engine (see
-// internal/engine) and points every docker call at it. Never fails host
-// start: a problem is logged with a retry hint and the host carries on
-// (the native macOS runtime may still serve workspaces).
+// internal/engine), points every docker call at it, and has each
+// workspace.start re-check it (engine.Keeper). Never fails host start: a
+// problem is logged with a retry hint and the host carries on (the native
+// macOS runtime may still serve workspaces).
 func setupEngine(ctx context.Context, interactive, disabled bool, logf func(string, ...any), beforeReexec func()) {
 	var out io.Writer = os.Stdout
 	if !interactive {
@@ -29,6 +31,16 @@ func setupEngine(ctx context.Context, interactive, disabled bool, logf func(stri
 	e, err := s.Ensure(ctx)
 	engine.Use(e)
 	logEngineResult(err, logf)
+
+	// Later repairs run without a terminal (the host may be unattended by
+	// then): start what is installed, never install or ask for a password.
+	keeper := &engine.Keeper{
+		New: func() *engine.Setup {
+			return engine.New(engine.Options{Disabled: disabled, Out: engine.LineWriter(logf), Logf: logf, BeforeReexec: beforeReexec})
+		},
+		Logf: logf,
+	}
+	dockerhost.EnsureEngine = keeper.Ensure
 }
 
 func logEngineResult(err error, logf func(string, ...any)) {
@@ -43,15 +55,18 @@ func logEngineResult(err error, logf func(string, ...any)) {
 	logf("WARNING: Docker engine setup failed: %v. Container workspaces need it; retry with `clux host start` (or `clux engine start`), and see `clux doctor`", err)
 }
 
-// runEngine is `clux engine status|start|stop`.
+// runEngine is `clux engine status|start|stop|reset`.
 func runEngine(args []string) error {
 	if len(args) != 1 {
-		return errors.New("usage: clux engine <status|start|stop>")
+		return errors.New("usage: clux engine <status|start|stop|reset>")
 	}
 	ctx, stop := interruptContext()
 	defer stop()
 	interactive := isTerminal(os.Stdin) && isTerminal(os.Stdout)
 	logf := func(f string, a ...any) { fmt.Printf(f+"\n", a...) }
+	newSetup := func() *engine.Setup {
+		return engine.New(engine.Options{Interactive: interactive, Out: os.Stdout, Logf: logf})
+	}
 	switch args[0] {
 	case "status":
 		st := engine.New(engine.Options{}).Detect(ctx)
@@ -61,7 +76,7 @@ func runEngine(args []string) error {
 		}
 		return nil
 	case "start":
-		s := engine.New(engine.Options{Interactive: interactive, Out: os.Stdout, Logf: logf})
+		s := newSetup()
 		e, err := s.Ensure(ctx)
 		if err != nil {
 			return err
@@ -70,7 +85,9 @@ func runEngine(args []string) error {
 		fmt.Println(s.Detect(ctx).Line())
 		return nil
 	case "stop":
-		return engine.New(engine.Options{Interactive: interactive, Out: os.Stdout, Logf: logf}).Stop(ctx)
+		return newSetup().Stop(ctx)
+	case "reset":
+		return newSetup().Reset(ctx)
 	}
-	return fmt.Errorf("unknown engine subcommand %q (status, start, stop)", args[0])
+	return fmt.Errorf("unknown engine subcommand %q (status, start, stop, reset)", args[0])
 }

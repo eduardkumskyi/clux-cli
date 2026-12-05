@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"syscall"
 	"time"
+
+	"github.com/eduardkumskyi/clux-cli/internal/engine"
 )
 
 // run executes req in the owner's login shell and waits for it.
@@ -20,7 +22,9 @@ func (e *Executor) run(req Request) Result {
 	out := &tail{limit: req.OutputLimit}
 	cmd := exec.Command(shell, "-lc", req.Command)
 	cmd.Dir = req.Dir
-	cmd.Env = append(os.Environ(), "NONINTERACTIVE=1", "CLUX_HOST_EXEC=1")
+	// engine.ShellEnv: a plain `docker` here reaches the engine the host
+	// uses (the clux-managed one has its own binary and socket).
+	cmd.Env = append(append(os.Environ(), engine.ShellEnv()...), "NONINTERACTIVE=1", "CLUX_HOST_EXEC=1")
 	// Stdin stays nil: /dev/null, so nothing can wait for input.
 	cmd.Stdout = out
 	cmd.Stderr = out
