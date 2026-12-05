@@ -31,13 +31,13 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/eduardkumskyi/clux-cli/internal/engine"
 	"github.com/eduardkumskyi/clux-cli/internal/redact"
 )
 
@@ -535,10 +535,11 @@ var (
 // runDockerWithoutLogin runs docker with a temporary, empty Docker config:
 // no saved logins and no credential helpers. The daemon endpoint is
 // carried over (DOCKER_HOST), since the active context (Docker Desktop,
-// colima, ...) lives in the config being skipped.
+// colima, ...) lives in the config being skipped; the clux-managed engine
+// sets DOCKER_HOST itself.
 func runDockerWithoutLogin(ctx context.Context, args ...string) (string, error) {
 	var env []string
-	if os.Getenv("DOCKER_HOST") == "" {
+	if os.Getenv("DOCKER_HOST") == "" && !engine.Current().HasDockerHost() {
 		if out, err := runDockerExec(ctx, nil, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"); err == nil {
 			if host := strings.TrimSpace(out); host != "" {
 				env = append(env, "DOCKER_HOST="+host)
@@ -556,11 +557,15 @@ func runDockerWithoutLogin(ctx context.Context, args ...string) (string, error) 
 	return runDockerExec(ctx, append(env, "DOCKER_CONFIG="+dir), args...)
 }
 
-// runDockerExec runs docker with the process environment plus env.
+// runDockerExec runs docker (the engine in use, internal/engine) with the
+// process environment plus env.
 func runDockerExec(ctx context.Context, env []string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd := engine.Command(ctx, args...)
 	if len(env) > 0 {
-		cmd.Env = append(os.Environ(), env...)
+		if cmd.Env == nil {
+			cmd.Env = os.Environ()
+		}
+		cmd.Env = append(cmd.Env, env...)
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

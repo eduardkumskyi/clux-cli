@@ -42,3 +42,7 @@ func Collect(storageRoot string) (Info, error) {
 		StorageGBTotal: diskGB,
 	}, nil
 }
+
+// TotalMemoryMB is this machine's physical memory, for sizing things that
+// share it (the clux-managed Docker VM, internal/engine).
+func TotalMemoryMB() (int64, error) { return totalMemoryMB() }

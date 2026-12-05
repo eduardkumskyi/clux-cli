@@ -6,8 +6,10 @@ already pay for — to offer its CPU, memory, and disk as a workspace host.
 
 ## Install
 
-No Go toolchain required — the install script grabs a prebuilt binary for your
-OS and architecture (macOS/Linux, amd64/arm64):
+The CLI is the only thing to install: no Go toolchain, and no Docker either
+(`clux host start` sets up a Docker engine itself if there is none, see
+*Docker engine*). The install script grabs a prebuilt binary for your OS and
+architecture (macOS/Linux, amd64/arm64):
 
 ```
 curl -fsSL https://clux.space/install.sh | sh
@@ -44,9 +46,12 @@ The first `clux host start` in a terminal walks through everything once:
    credentials no longer work (the computer was removed on the website, or
    its token revoked), it says so and runs the same login once, then carries
    on with the new token.
-2. **Native runtime (Mac).** Offers to set up the native macOS runtime for
+2. **Docker engine.** Container workspaces need one; if Docker is not
+   running it is started, and if there is none it is set up (see *Docker
+   engine*). On Linux that asks for your sudo password once.
+3. **Native runtime (Mac).** Offers to set up the native macOS runtime for
    iOS/Xcode workspaces (see *Native macOS runtime*).
-3. **Background.** Asks "Keep this computer online in the background
+4. **Background.** Asks "Keep this computer online in the background
    (starts when you log in)? [Y/n]". Yes installs a per-user service and
    returns your terminal; no keeps it in the foreground as before. The answer
    is remembered (`"service"` in `~/.clux/config.json`).
@@ -72,11 +77,12 @@ Run `clux help` for the full command list.
 | `clux login` | `--token <PAT>` (optional)<br>`--backend-url <url>` (default `https://api.clux.space`, or the one stored before) | Without `--token`: browser login. Prints `To connect this computer, open: <url> and confirm the code ABCD-EFGH`, opens the browser (not over SSH), polls until you confirm, deny, or the code expires (10 min). On a computer that was connected before, the backend returns the same host. With `--token`: verifies the token by registering once. Either way it stores credentials in `~/.clux/config.json` and restarts the background service if it runs. |
 | `clux logout` | none | Stops and removes the background service, then removes stored credentials (your answers to the one-time questions are kept). |
 | `clux whoami` | none | Shows the identity of the currently configured host (dials the backend to re-verify stored credentials). While `clux host start` or the background service runs, it answers from local config instead, since a second register would replace the live tunnel; `clux doctor` then only checks that the backend is reachable. |
-| `clux doctor` | none | Checks the local environment: Docker CLI reachability, whether the Docker daemon can actually run privileged, CPU/memory resource-limited containers with their own cgroup namespace (catches daemons that refuse `--privileged` and cgroup v2 "threaded mode" setups that reject `--cpus`/`--memory`, before a workspace start fails the same way), stored credentials, system info collection, and backend connectivity. |
-| `clux host start` | `--foreground` (stay in this terminal, never offer the service; what the service runs)<br>`--background` (use the service even after an earlier "no")<br>`--interval <duration>` (default `30s`)<br>`--no-native-prompt` (macOS: don't offer the native runtime) | Registers this machine and keeps it online: opens the tunnel, sends heartbeats on the given interval, and answers workspace lifecycle commands from the backend. Reconnects automatically (see *Connection resilience*). In a terminal it first logs in if needed and offers the background service (see *Usage*); if the service already runs it says so and exits 0. Only one instance runs per machine (`~/.clux/host.lock`). Exits cleanly on SIGINT/SIGTERM; running workspace containers are left running. |
+| `clux doctor` | none | Checks the local environment: which Docker engine is used (an already running Docker, Docker Desktop, OrbStack, or the clux-managed engine) and whether it runs, whether the Docker daemon can actually run privileged, CPU/memory resource-limited containers with their own cgroup namespace (catches daemons that refuse `--privileged` and cgroup v2 "threaded mode" setups that reject `--cpus`/`--memory`, before a workspace start fails the same way), stored credentials, system info collection, and backend connectivity. |
+| `clux host start` | `--foreground` (stay in this terminal, never offer the service; what the service runs)<br>`--background` (use the service even after an earlier "no")<br>`--interval <duration>` (default `30s`)<br>`--no-native-prompt` (macOS: don't offer the native runtime)<br>`--no-engine-setup` (don't start or install a Docker engine; also `CLUX_NO_ENGINE_SETUP=1`) | Registers this machine and keeps it online: first makes sure a Docker engine runs (see *Docker engine*), then opens the tunnel, sends heartbeats on the given interval, and answers workspace lifecycle commands from the backend. Reconnects automatically (see *Connection resilience*). In a terminal it first logs in if needed and offers the background service (see *Usage*); if the service already runs it says so and exits 0. Only one instance runs per machine (`~/.clux/host.lock`). Exits cleanly on SIGINT/SIGTERM; running workspace containers are left running. |
 | `clux host stop` | none | Stops the background service and removes it, so it does not start at the next login. If a `clux host start` runs in a terminal, says so (stop it with Ctrl+C there). |
 | `clux host status` | none | Local summary (does not dial the backend): background service state and pid, a terminal instance if any, host name/id, backend, CLI version, last connection event from the log, native runtime slots and the workspaces they hold. |
 | `clux host logs` | `-f` (follow, across log rotation)<br>`-n N` (default 100) | Prints the end of `~/.clux/logs/host.log`. |
+| `clux engine status` / `start` / `stop` | none | The Docker engine container workspaces run on. `status`: which engine and whether it runs (exit 1 if none runs). `start`: what `clux host start` does first (start the installed engine, or set one up). `stop`: stops the clux-managed engine's VM (workspace containers stop with it); other engines are left to you. |
 | `clux native install` | `--owner <user>` (default: the account that ran `sudo`)<br>`--slots N` (agent users = native workspaces that can exist at once; default: keep, 4 at first) | macOS, root. Sets up the native runtime for iOS/Xcode workspaces (see *Native macOS runtime*). Idempotent; re-run it with another `--slots` to grow/shrink the pool. From v0.7.0 on the daemons follow `clux update` by themselves (see *Updates*); an older install needs this once. |
 | `clux native uninstall` | `--purge` (also delete workspace files) | macOS, root. Removes the daemons, pf anchor, config and runtime. Deleting the hidden account needs Full Disk Access; without it the exact commands to finish are printed. |
 | `clux native status` | none | Shows the native runtime's state: account, daemons, pf, Seatbelt self-check, running workspaces. |
@@ -96,11 +102,58 @@ capacity is actually available to schedule workspaces onto.
 
 See [`internal/tunnel`](internal/tunnel) for the wire protocol.
 
+## Docker engine
+
+Container workspaces run on a Docker engine. `clux host start` makes sure
+one runs before it connects; nothing has to be installed besides the CLI.
+
+- **Docker already runs** (`docker info` answers): it is used as is.
+- **macOS, Docker Desktop or OrbStack installed but not running:** it is
+  opened and given up to 2 minutes to come up.
+- **macOS, nothing installed:** clux sets up its own engine, with no admin
+  password and no Homebrew: pinned releases of [Colima](https://github.com/abiosoft/colima)
+  0.10.3, [Lima](https://github.com/lima-vm/lima) 2.3.0 and the static Docker
+  CLI 29.10.0 for your Mac's architecture, each checked against a SHA-256
+  built into the clux binary (a mismatch is refused), unpacked under
+  `~/.clux/engine/` (a versioned directory, renamed into place only when
+  complete). It runs one Linux VM (Colima profile `clux`, Apple's
+  Virtualization framework) with half your CPUs (2-8) and half your memory
+  (2-16 GiB) and a 100 GiB sparse disk; no folder of your Mac is shared with
+  it. The first start downloads a VM image of a few hundred MB (usually 2-5
+  minutes); later starts take under a minute, and every `clux host start`
+  starts the VM if it is stopped. Needs macOS 13 or newer (older: install
+  Docker Desktop). Workspace volumes live in that VM, so once it runs it
+  stays the engine clux uses. The CLI's own docker calls use that engine's
+  docker binary and socket (`~/.clux/engine/vm/clux/docker.sock`); your own
+  `docker` command and `~/.docker` are not touched. `clux engine stop`
+  stops it; deleting `~/.clux/engine` removes it with its workspaces.
+- **Linux, Docker installed but not running:** `sudo systemctl enable --now
+  docker` (`sudo service docker start` without systemd).
+- **Linux, nothing installed:** clux says what it is about to do, then runs
+  Docker's official install script (`https://get.docker.com`, downloaded to
+  a temp file, run with `sudo sh`), starts Docker and adds you to the
+  `docker` group (`sudo usermod -aG docker $USER`). The new group normally
+  needs a new login; instead clux restarts itself under `sg docker` (no
+  password for a group you belong to), so it carries on in the same
+  terminal. Running as root skips sudo and the group. Rootless Docker is not
+  an option: workspaces run privileged (see `SECURITY.md`).
+- **Windows:** not automatic; install Docker Desktop with the WSL 2 backend.
+
+The background service and other runs without a terminal never prompt and
+never use sudo: they start an installed engine (the clux-managed VM, Docker
+Desktop, OrbStack; on Linux only when running as root) or log `run clux host
+start in a terminal once to set up Docker`. A Linux service started before
+you joined the `docker` group restarts itself under `sg docker` too. If the
+setup fails, the error is logged with a retry hint and the host stays
+online (on a Mac the native runtime may still serve workspaces). Manage
+Docker yourself? Pass `--no-engine-setup` (a background service installed
+by that run gets it too) or set `CLUX_NO_ENGINE_SETUP=1`.
+
 ## Background service
 
 `clux host start` answered with "yes" (or `--background`) installs a
 per-user service that runs `<clux binary> host start --foreground
---no-native-prompt` with a stable path to the binary you ran: the symlink
+--no-native-prompt` (plus `--no-engine-setup` if you gave it) with a stable path to the binary you ran: the symlink
 you started it by or `clux` on your `PATH` (e.g. `/opt/homebrew/bin/clux`,
 which survives `brew upgrade`), not the versioned Cellar path behind it. A
 binary in a temp dir or Go build cache is refused (the host keeps running
@@ -117,7 +170,8 @@ in the foreground):
 - **Windows:** not supported yet; `clux host start` says so and runs in
   the foreground.
 
-The service gets your `PATH` from install time (so it finds `docker`) and
+The service gets your `PATH` from install time (so it finds `docker`; Docker
+Desktop's and OrbStack's own CLI locations are tried too) and
 `CLUX_SERVICE=1`. It writes `~/.clux/logs/host.log` (its raw stdout/stderr
 go to `~/.clux/logs/service.log`). It never prompts. Not logged in or CLI
 too old: it waits for a login or an updated binary instead of restarting in

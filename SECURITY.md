@@ -39,6 +39,12 @@ security boundary against the code running in it, and the code running in
 it is the agent's and the user's, steered by the configured backend. What
 that means depends on where Docker runs:
 
+- **The clux-managed engine (macOS, see the README's *Docker engine*):**
+  the container is confined to that engine's Linux VM. No folder of your
+  Mac is shared with the VM, so workspace code can take over the VM and
+  every container in it (other workspaces included) and reach the network,
+  but not your files. Its binaries (Colima, Lima, the Docker CLI) are pinned
+  releases checked against SHA-256 hashes built into `clux`.
 - **Docker Desktop (macOS, Windows), OrbStack, colima and similar:** the
   container is confined to that product's Linux VM. Workspace code can
   take over the VM (and every other container in it, including other

@@ -51,8 +51,11 @@ type Manager struct {
 	StateDir   string // ~/.clux (logs live in StateDir/logs)
 	Path       string // PATH for the service (docker etc. live outside launchd's default)
 	ConfigHome string // $XDG_CONFIG_HOME, "" = Home/.config
-	Run        Runner
-	Sleep      func(time.Duration) // nil = time.Sleep; tests skip the waits
+	// NoEngineSetup: installed by a `host start --no-engine-setup`, so the
+	// service leaves Docker alone too.
+	NoEngineSetup bool
+	Run           Runner
+	Sleep         func(time.Duration) // nil = time.Sleep; tests skip the waits
 }
 
 // New is the Manager for the current user and binary.
@@ -144,7 +147,11 @@ func TemporaryBinary(exe string, tempDirs ...string) bool {
 
 // Args is what the service runs: always foreground, never prompting.
 func (m *Manager) Args() []string {
-	return []string{m.Exe, "host", "start", "--foreground", "--no-native-prompt"}
+	args := []string{m.Exe, "host", "start", "--foreground", "--no-native-prompt"}
+	if m.NoEngineSetup {
+		args = append(args, "--no-engine-setup")
+	}
+	return args
 }
 
 // LogPath is where the service's own stdout/stderr go (crashes, panics);

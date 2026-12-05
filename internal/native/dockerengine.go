@@ -2,10 +2,11 @@ package native
 
 import (
 	"context"
-	"os/exec"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/eduardkumskyi/clux-cli/internal/engine"
 )
 
 // dockerTTL: the Docker engine's size changes only when the user resizes
@@ -13,8 +14,8 @@ import (
 const dockerTTL = time.Minute
 
 // DockerEngine is what the Docker engine itself can give containers. On
-// macOS and Windows that is Docker Desktop's (or OrbStack's) Linux VM, not
-// the whole machine: a 16 GB Mac with a 4 GB VM can only run 4 GB of
+// macOS and Windows that is the engine's Linux VM (Docker Desktop's,
+// OrbStack's or the clux-managed one, internal/engine), not the whole machine: a 16 GB Mac with a 4 GB VM can only run 4 GB of
 // workspaces. The backend uses it for capacity, admission and the default
 // workspace size (older backends ignore the field).
 type DockerEngine struct {
@@ -39,7 +40,7 @@ func ParseDockerInfo(out string) (DockerEngine, bool) {
 func probeDocker(ctx context.Context) (DockerEngine, bool) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "docker", "info", "--format", "{{.NCPU}} {{.MemTotal}}").Output()
+	out, err := engine.Command(ctx, "info", "--format", "{{.NCPU}} {{.MemTotal}}").Output()
 	if err != nil {
 		return DockerEngine{}, false
 	}
