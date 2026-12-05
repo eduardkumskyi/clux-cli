@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"github.com/eduardkumskyi/clux-cli/internal/dockerhost"
 	"github.com/eduardkumskyi/clux-cli/internal/engine"
@@ -16,7 +17,10 @@ import (
 // workspace.start re-check it (engine.Keeper). Never fails host start: a
 // problem is logged with a retry hint and the host carries on (the native
 // macOS runtime may still serve workspaces).
-func setupEngine(ctx context.Context, interactive, disabled bool, logf func(string, ...any), beforeReexec func()) {
+//
+// The returned Keeper must be shut down at host exit (Shutdown), so a VM
+// start it is running is interrupted cleanly before the process ends.
+func setupEngine(ctx context.Context, interactive, disabled bool, logf func(string, ...any), beforeReexec func()) *engine.Keeper {
 	var out io.Writer = os.Stdout
 	if !interactive {
 		out = engine.LineWriter(logf)
@@ -41,7 +45,11 @@ func setupEngine(ctx context.Context, interactive, disabled bool, logf func(stri
 		Logf: logf,
 	}
 	dockerhost.EnsureEngine = keeper.Ensure
+	return keeper
 }
+
+// keeperShutdownLimit: colima's grace after SIGINT, plus a little.
+const keeperShutdownLimit = 45 * time.Second
 
 func logEngineResult(err error, logf func(string, ...any)) {
 	if err == nil {

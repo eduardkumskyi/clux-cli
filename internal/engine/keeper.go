@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -29,6 +30,33 @@ type Keeper struct {
 	inflight *repair
 	backoff  time.Duration
 	next     time.Time
+	base     context.Context // parent of every repair; Shutdown cancels it
+	cancel   context.CancelFunc
+	stopped  bool
+}
+
+// Shutdown is for host exit: it interrupts a repair in progress (colima
+// gets SIGINT and up to cancelGrace to stop, see command) and waits for it
+// up to limit, so the process does not exit with colima half-way through a
+// VM start while the engine lock is released to the next clux. Later
+// Ensure calls fail.
+func (k *Keeper) Shutdown(limit time.Duration) {
+	k.mu.Lock()
+	k.stopped = true
+	if k.cancel != nil {
+		k.cancel()
+	}
+	r := k.inflight
+	k.mu.Unlock()
+	if r == nil {
+		return
+	}
+	t := time.NewTimer(limit)
+	defer t.Stop()
+	select {
+	case <-r.done:
+	case <-t.C:
+	}
 }
 
 type repair struct {
@@ -39,9 +67,11 @@ type repair struct {
 const (
 	keeperMinBackoff = 15 * time.Second
 	keeperMaxBackoff = 5 * time.Minute
-	// keeperRepairLimit bounds one repair (a VM start, or a first start
-	// after `clux engine reset`).
-	keeperRepairLimit = colimaLimit + managedWait
+	// keeperRepairLimit only backstops one repair: its steps have their own
+	// limits (lock wait up to colimaLimit, then colima start up to
+	// colimaLimit counted from when it runs, then managedWait), so this
+	// never cuts a VM start short after a long wait for the lock.
+	keeperRepairLimit = 2*colimaLimit + managedWait + 5*time.Minute
 )
 
 // Ensure makes sure the current endpoint answers, repairing it if needed.
@@ -54,6 +84,13 @@ func (k *Keeper) Ensure(ctx context.Context) error {
 		return nil
 	}
 	k.mu.Lock()
+	if k.stopped {
+		k.mu.Unlock()
+		return errors.New("the host is shutting down")
+	}
+	if k.base == nil {
+		k.base, k.cancel = context.WithCancel(context.Background())
+	}
 	r := k.inflight
 	if r == nil {
 		if now := s.now(); now.Before(k.next) {
@@ -62,7 +99,7 @@ func (k *Keeper) Ensure(ctx context.Context) error {
 		}
 		r = &repair{done: make(chan struct{})}
 		k.inflight = r
-		go k.repair(s, r)
+		go k.repair(k.base, s, r)
 	}
 	k.mu.Unlock()
 	select {
@@ -73,8 +110,8 @@ func (k *Keeper) Ensure(ctx context.Context) error {
 	}
 }
 
-func (k *Keeper) repair(s *Setup, r *repair) {
-	ctx, cancel := context.WithTimeout(context.Background(), keeperRepairLimit)
+func (k *Keeper) repair(base context.Context, s *Setup, r *repair) {
+	ctx, cancel := context.WithTimeout(base, keeperRepairLimit)
 	defer cancel()
 	e, err := s.Ensure(ctx)
 	Use(e)

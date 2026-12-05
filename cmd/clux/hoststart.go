@@ -226,7 +226,8 @@ func runHostStart(args []string) error {
 	// hand-over to the service (which never prompts or uses sudo). Never
 	// blocks host start. The host lock needs no release before a re-exec:
 	// its descriptor is close-on-exec, so the restarted process retakes it.
-	setupEngine(ctx, interactive, engineSetupOff, logger.Printf, logger.Flush)
+	keeper := setupEngine(ctx, interactive, engineSetupOff, logger.Printf, logger.Flush)
+	defer keeper.Shutdown(keeperShutdownLimit)
 
 	// macOS: offer the native runtime once (interactive only), or warn if
 	// it is installed but unhealthy. Never blocks docker-only mode.

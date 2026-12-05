@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -101,7 +100,8 @@ type Setup struct {
 	assets       map[string][]asset
 	out          io.Writer
 	in           io.Reader
-	lines        chan lineRead // started on the first question
+	pending      chan lineRead           // the read in progress, if any (readLine)
+	diskUsed     func(path string) int64 // tests; nil = allocated blocks on disk
 	logf         func(string, ...any)
 	beforeReexec func()
 	noReexec     bool
@@ -282,28 +282,42 @@ type lineRead struct {
 }
 
 // readLine reads one answer, giving up when ctx ends (Ctrl+C at a
-// question). The terminal is read by one goroutine for the life of the
-// Setup, so a question left unanswered never races a later one.
+// question). One read is pending at a time, byte by byte up to the
+// newline: nothing past the answer is consumed (the next question, e.g.
+// host start's background-service offer, reads stdin itself). A read left
+// pending by a cancel delivers to the next question.
 func (s *Setup) readLine(ctx context.Context) (string, error) {
-	if s.lines == nil {
-		lines, in := make(chan lineRead), s.in
-		s.lines = lines
+	if s.pending == nil {
+		ch, in := make(chan lineRead, 1), s.in
+		s.pending = ch
 		go func() {
-			r := bufio.NewReader(in)
-			for {
-				line, err := r.ReadString('\n')
-				lines <- lineRead{line, err}
-				if err != nil {
-					return
-				}
-			}
+			line, err := readLineUnbuffered(in)
+			ch <- lineRead{line, err}
 		}()
 	}
 	select {
-	case l := <-s.lines:
+	case l := <-s.pending:
+		s.pending = nil
 		return l.line, l.err
 	case <-ctx.Done():
 		return "", ctx.Err()
+	}
+}
+
+func readLineUnbuffered(r io.Reader) (string, error) {
+	var line []byte
+	b := make([]byte, 1)
+	for {
+		n, err := r.Read(b)
+		if n == 1 {
+			line = append(line, b[0])
+			if b[0] == '\n' {
+				return string(line), nil
+			}
+		}
+		if err != nil {
+			return string(line), err
+		}
 	}
 }
 
@@ -703,6 +717,9 @@ func (s *Setup) lockVM(ctx context.Context) (func(), error) {
 		}
 		if !s.now().Before(deadline) || !s.sleep(ctx, pollEvery) {
 			f.Close()
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("stopped waiting for another clux to finish with the clux Docker engine: %w", ctx.Err())
+			}
 			return nil, errors.New("another clux has been starting the clux Docker engine for too long; try again later")
 		}
 	}
@@ -777,14 +794,42 @@ func (s *Setup) markReady(key string) {
 // broken). A stopped instance may hold data: never treated as half-built.
 func (s *Setup) halfBuilt(ctx context.Context, key string) bool {
 	inst, err := s.limaInstance(ctx, key)
-	if err != nil {
-		return strings.Contains(err.Error(), "no instance")
+	switch {
+	case errors.Is(err, errNoInstance):
+	case err != nil:
+		return false
+	case inst.Status != "" && inst.Status != "Uninitialized" && inst.Status != "Broken" && inst.Status != "Installing":
+		return false
 	}
-	switch inst.Status {
-	case "", "Uninitialized", "Broken", "Installing":
-		return true
+	// And it holds (almost) nothing: workspace data lives in the instance's
+	// writable disk and Colima's data disk (Lima's _disks). The read-only
+	// base image is not counted. When in doubt, the caller points at
+	// `clux engine reset` instead.
+	lima := filepath.Join(s.vmHome(), "_lima")
+	used := s.allocated(filepath.Join(lima, limaInstance, "diffdisk")) + s.allocated(filepath.Join(lima, "_disks"))
+	return used < halfBuiltMaxBytes
+}
+
+// halfBuiltMaxBytes: a VM whose disks hold more than this may hold
+// workspaces and is never deleted automatically.
+const halfBuiltMaxBytes = 500 << 20
+
+// allocated is the space really used by a file or a directory tree
+// (sparse disks count only what is written).
+func (s *Setup) allocated(path string) int64 {
+	if s.diskUsed != nil {
+		return s.diskUsed(path)
 	}
-	return false
+	var total int64
+	_ = filepath.WalkDir(path, func(_ string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			if fi, err := d.Info(); err == nil {
+				total += allocatedBytes(fi)
+			}
+		}
+		return nil
+	})
+	return total
 }
 
 // colimaStart runs `colima start`, with the creation flags when there is
@@ -836,6 +881,11 @@ func (s *Setup) limaInstance(ctx context.Context, key string) (limaInst, error) 
 	defer cancel()
 	out, err := s.run(ctx, cmdSpec{name: s.limactl(key), args: []string{"list", "--json", limaInstance}, env: s.colimaEnv(key)})
 	if err != nil {
+		// Lima 2.3.0 for an unknown name: `No instance matching colima-clux
+		// found.` and "unmatched instances", exit 1 (cmd/limactl/list.go).
+		if low := strings.ToLower(string(out)); strings.Contains(low, "no instance") || strings.Contains(low, "unmatched instances") {
+			return limaInst{}, errNoInstance
+		}
 		return limaInst{}, fmt.Errorf("limactl list: %v %s", err, strings.TrimSpace(string(out)))
 	}
 	for _, line := range strings.Split(string(out), "\n") {
@@ -844,8 +894,10 @@ func (s *Setup) limaInstance(ctx context.Context, key string) (limaInst, error) 
 			return inst, nil
 		}
 	}
-	return limaInst{}, fmt.Errorf("limactl list: no instance %s", limaInstance)
+	return limaInst{}, errNoInstance
 }
+
+var errNoInstance = errors.New("limactl list: no instance " + limaInstance)
 
 // verifyNoMounts fails closed: a VM whose mounts cannot be read, or that
 // mounts any host directory, is not used (its containers are privileged).

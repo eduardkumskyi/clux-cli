@@ -5,9 +5,19 @@ package engine
 import (
 	"errors"
 	"os"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
+
+// allocatedBytes is the space a file really occupies (st_blocks are 512
+// bytes on Linux and macOS), so a sparse VM disk counts what was written.
+func allocatedBytes(fi os.FileInfo) int64 {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return int64(st.Blocks) * 512
+	}
+	return fi.Size()
+}
 
 // tryFlock takes an exclusive lock on f without waiting; busy=true if
 // another process holds it.

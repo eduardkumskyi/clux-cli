@@ -115,7 +115,7 @@ func newFake(t *testing.T, goos string) (*Setup, *fakeSys) {
 }
 
 func answer(s *Setup, text string) {
-	s.in, s.lines = bufio.NewReader(strings.NewReader(text)), nil
+	s.in, s.pending = bufio.NewReader(strings.NewReader(text)), nil
 }
 
 func (f *fakeSys) exec(s *Setup, c cmdSpec) ([]byte, error) {
@@ -169,6 +169,7 @@ func (f *fakeSys) exec(s *Setup, c cmdSpec) ([]byte, error) {
 	case strings.Contains(line, "colima delete"):
 		_ = os.Remove(s.colimaYAML())
 		delete(f.files, s.colimaYAML())
+		f.limaJSON, f.limaErr = noMountsJSON, nil // the new VM is a clean one
 	case strings.Contains(line, "colima start"):
 		// colima writes its config on the first start.
 		_ = os.MkdirAll(filepath.Dir(s.colimaYAML()), 0o755)
@@ -552,7 +553,7 @@ func TestConfirmIsCancellable(t *testing.T) {
 	s, _ := newFake(t, "darwin")
 	r, w := io.Pipe()
 	defer w.Close()
-	s.in, s.lines = r, nil
+	s.in, s.pending = r, nil
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan bool)
 	go func() { done <- s.confirm(ctx, "Delete?", true) }()
