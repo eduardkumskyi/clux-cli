@@ -231,6 +231,9 @@ func (s *Setup) managedChosen() bool {
 
 // defaultEndpoint: no probes, only files (Current must be cheap).
 func (s *Setup) defaultEndpoint() Endpoint {
+	if s.goos != "darwin" { // the managed engine is macOS-only
+		return s.systemEndpoint()
+	}
 	if key, ok := s.installedKey(); ok {
 		return s.managedEndpoint(key)
 	}

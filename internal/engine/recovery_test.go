@@ -14,7 +14,7 @@ import (
 // A question consumes its answer line only: the next reader of the same
 // stdin (host start's background-service offer) gets the next line.
 func TestConfirmLeavesTheNextLine(t *testing.T) {
-	s, _ := newFake(t, "linux")
+	s, _ := newFake(t, "windows") // questions are OS-independent
 	stdin := strings.NewReader("y\nn\n")
 	s.in, s.pending = stdin, nil
 	if !s.confirm(context.Background(), "Install Docker Engine now?", true) {

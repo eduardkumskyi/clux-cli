@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -50,6 +51,12 @@ const noMountsJSON = `{"name":"colima-clux","status":"Running","config":{"cpus":
 
 func newFake(t *testing.T, goos string) (*Setup, *fakeSys) {
 	t.Helper()
+	if runtime.GOOS == "windows" && goos != "windows" {
+		// The macOS engine and the Linux install never run on Windows
+		// (TestWindowsNeverReachesMacOrLinuxPaths); their fakes use Unix
+		// paths, file modes and flock.
+		t.Skip("macOS/Linux engine behavior; never runs on Windows")
+	}
 	f := &fakeSys{
 		t: t, up: map[string]bool{}, osName: "Ubuntu 24.04 LTS", upAfter: map[string]string{},
 		failCmd: map[string]error{}, failOnce: map[string]error{}, files: map[string]bool{}, onPath: map[string]string{},
@@ -550,7 +557,7 @@ func TestVMLockGivesUp(t *testing.T) {
 
 // Ctrl+C at a question: no answer is waited for.
 func TestConfirmIsCancellable(t *testing.T) {
-	s, _ := newFake(t, "darwin")
+	s, _ := newFake(t, "windows") // questions are OS-independent
 	r, w := io.Pipe()
 	defer w.Close()
 	s.in, s.pending = r, nil
@@ -744,6 +751,43 @@ func TestWindowsHint(t *testing.T) {
 	}
 }
 
+// On Windows the engine only probes and hints: even with leftovers of a
+// managed install, Docker Desktop paths or Linux tools around, nothing of
+// the macOS or Linux setup runs (no download, colima, sudo, systemctl).
+func TestWindowsNeverReachesMacOrLinuxPaths(t *testing.T) {
+	s, f := newFake(t, "windows")
+	installManagedFiles(t, s, installKey)
+	existingVM(t, s)
+	f.files["/Applications/Docker.app"] = true
+	f.files["/opt/docker-desktop"] = true
+	f.onPath["sudo"], f.onPath["dockerd"], f.onPath["snap"], f.onPath["sg"] = "sudo", "dockerd", "snap", "sg"
+	f.downloads[getDockerURL] = []byte("#!/bin/sh\n")
+	answer(s, "y\ny\n")
+	if e, err := s.Ensure(context.Background()); !isHint(err, "WSL 2") || e.Kind == KindManaged {
+		t.Fatalf("e=%+v err=%v", e, err)
+	}
+	if st := s.Detect(context.Background()); st.Kind != KindNone {
+		t.Fatalf("Detect = %+v", st)
+	}
+	if e := s.defaultEndpoint(); e.Kind == KindManaged {
+		t.Fatalf("defaultEndpoint = %+v", e)
+	}
+	if err := s.Stop(context.Background()); err == nil {
+		t.Fatal("Stop ran on Windows")
+	}
+	if err := s.Reset(context.Background()); err == nil {
+		t.Fatal("Reset ran on Windows")
+	}
+	k := &Keeper{New: func() *Setup { return s }}
+	_ = k.Ensure(context.Background())
+	k.Shutdown(time.Second)
+	for _, c := range f.calls {
+		if !strings.HasPrefix(c, "probe ") {
+			t.Fatalf("ran %q on Windows", c)
+		}
+	}
+}
+
 func TestMacTooOld(t *testing.T) {
 	s, f := newFake(t, "darwin")
 	inner := s.run
@@ -811,10 +855,11 @@ func TestShellEnv(t *testing.T) {
 	if env := ShellEnv(); env != nil {
 		t.Fatalf("non-managed: %v", env)
 	}
-	Use(Endpoint{Kind: KindManaged, Docker: "/e/k/bin/docker", Env: []string{"DOCKER_HOST=unix:///e/vm/clux/docker.sock", "DOCKER_CONFIG=/e/docker-config"}})
+	docker := filepath.Join(string(filepath.Separator)+"e", "k", "bin", "docker")
+	Use(Endpoint{Kind: KindManaged, Docker: docker, Env: []string{"DOCKER_HOST=unix:///e/vm/clux/docker.sock", "DOCKER_CONFIG=/e/docker-config"}})
 	t.Cleanup(func() { Use(Endpoint{}) })
 	env := strings.Join(ShellEnv(), "\n")
-	for _, want := range []string{"DOCKER_HOST=unix:///e/vm/clux/docker.sock", "DOCKER_CONFIG=/e/docker-config", "PATH=/e/k/bin:"} {
+	for _, want := range []string{"DOCKER_HOST=unix:///e/vm/clux/docker.sock", "DOCKER_CONFIG=/e/docker-config", "PATH=" + filepath.Dir(docker) + string(os.PathListSeparator)} {
 		if !strings.Contains(env, want) {
 			t.Errorf("ShellEnv lacks %q:\n%s", want, env)
 		}

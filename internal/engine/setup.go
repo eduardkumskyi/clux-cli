@@ -922,7 +922,7 @@ func (s *Setup) verifyNoMounts(ctx context.Context, key string) error {
 // Stop stops the managed engine's VM (containers stop with it).
 func (s *Setup) Stop(ctx context.Context) error {
 	key, ok := s.installedKey()
-	if !ok {
+	if !ok || s.goos != "darwin" {
 		return errors.New("the clux-managed Docker engine is not installed (clux only stops the engine it manages)")
 	}
 	return s.stream(ctx, s.colimaCmd(key, "stop", "--profile", profile))
@@ -932,7 +932,7 @@ func (s *Setup) Stop(ctx context.Context) error {
 // start creates a fresh one. Terminal only.
 func (s *Setup) Reset(ctx context.Context) error {
 	key, ok := s.installedKey()
-	if !ok {
+	if !ok || s.goos != "darwin" {
 		return errors.New("the clux-managed Docker engine is not installed (clux only resets the engine it manages)")
 	}
 	if !s.interactive {
