@@ -18,6 +18,7 @@ import (
 	"github.com/eduardkumskyi/clux-cli/internal/backoff"
 	"github.com/eduardkumskyi/clux-cli/internal/config"
 	"github.com/eduardkumskyi/clux-cli/internal/egress"
+	"github.com/eduardkumskyi/clux-cli/internal/engine"
 	"github.com/eduardkumskyi/clux-cli/internal/hostexec"
 	"github.com/eduardkumskyi/clux-cli/internal/hostlock"
 	"github.com/eduardkumskyi/clux-cli/internal/hostsession"
@@ -67,6 +68,7 @@ func runHostStart(args []string) error {
 	noNativePrompt := fs.Bool("no-native-prompt", false, "macOS: don't offer to install the native runtime (set it up later with `sudo clux native install`)")
 	foreground := fs.Bool("foreground", false, "run in this terminal; never offer or hand over to the background service (what the service itself runs)")
 	background := fs.Bool("background", false, "run as the background service, even if you answered no before")
+	noEngineSetup := fs.Bool("no-engine-setup", false, "don't install or start a Docker engine (you run Docker yourself); same as "+engine.EnvDisable+"=1")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -122,9 +124,12 @@ func runHostStart(args []string) error {
 		}
 	}
 
+	engineSetupOff := *noEngineSetup || engine.DisabledByEnv()
 	svc, svcErr := newService()
 	if svcErr != nil {
 		svc = nil
+	} else {
+		svc.NoEngineSetup = engineSetupOff
 	}
 	if interactive && !*foreground && svc != nil && svc.Supported() {
 		if st, _ := svc.Status(); st.Running {
@@ -214,6 +219,15 @@ func runHostStart(args []string) error {
 			return err
 		}
 	}
+
+	// Container workspaces need a Docker engine: start the one installed, or
+	// set one up (internal/engine). First, so a Linux re-exec under the new
+	// docker group happens before any question is asked, and before a
+	// hand-over to the service (which never prompts or uses sudo). Never
+	// blocks host start. The host lock needs no release before a re-exec:
+	// its descriptor is close-on-exec, so the restarted process retakes it.
+	keeper := setupEngine(ctx, interactive, engineSetupOff, logger.Printf, logger.Flush)
+	defer keeper.Shutdown(keeperShutdownLimit)
 
 	// macOS: offer the native runtime once (interactive only), or warn if
 	// it is installed but unhealthy. Never blocks docker-only mode.

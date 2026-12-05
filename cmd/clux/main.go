@@ -2,9 +2,9 @@
 // machine's CPU/memory/storage with a Clux backend and keeps it marked
 // online over a long-lived tunnel connection. Once registered, `host start`
 // also answers workspace.start/stop/delete lifecycle commands (docker
-// run/stop/rm against this machine's own Docker daemon, see
-// internal/dockerhost; or, on a Mac with `clux native install`, the native
-// macOS runtime, see internal/native) and proxies dial.open/data/close stream frames to
+// run/stop/rm against this machine's own Docker engine, set up if needed by
+// internal/engine, see internal/dockerhost; or, on a Mac with `clux native
+// install`, the native macOS runtime, see internal/native) and proxies dial.open/data/close stream frames to
 // locally-published container ports (internal/dialproxy), all multiplexed
 // over that same connection -- see internal/tunnel for the wire protocol
 // and internal/sysinfo for the capacity numbers reported.
@@ -16,11 +16,11 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"os/exec"
 	"strings"
 	"time"
 
 	"github.com/eduardkumskyi/clux-cli/internal/config"
+	"github.com/eduardkumskyi/clux-cli/internal/engine"
 	"github.com/eduardkumskyi/clux-cli/internal/tunnel"
 )
 
@@ -76,6 +76,8 @@ func main() {
 		}
 	case "native":
 		err = runNative(args)
+	case "engine":
+		err = runEngine(args)
 	case "help", "-h", "--help":
 		printUsage()
 		return
@@ -102,13 +104,16 @@ commands:
   login --token <PAT> [--backend-url <url>]   connect with a token from the dashboard (servers/CI)
   logout                                      stop the background service and remove stored credentials
   whoami                                      show the identity of the currently configured host
-  doctor                                      check local environment (docker, config, connectivity)
-  host start [--foreground | --background] [--interval <duration>] [--no-native-prompt]
-                                              keep this computer online; in a terminal it offers
-                                              (once) to run in the background, starting at login
+  doctor                                      check local environment (Docker engine, config, connectivity)
+  host start [--foreground | --background] [--interval <duration>] [--no-native-prompt] [--no-engine-setup]
+                                              keep this computer online; sets up Docker if it is
+                                              missing; in a terminal it offers (once) to run in
+                                              the background, starting at login
   host stop                                   stop the background service (and keep it from starting at login)
   host status                                 background service, connected host, backend, native runtime
   host logs [-f] [-n N]                       print (or follow) ~/.clux/logs/host.log
+  engine status|start|stop|reset              the Docker engine container workspaces run on
+                                              (start sets one up if needed; stop/reset: clux-managed only)
   native install [--owner <user>] [--slots N] (macOS, root) set up the native runtime for iOS/Xcode workspaces
   native uninstall [--purge]                  (macOS, root) remove the native runtime
   native status                               show the native runtime's state
@@ -201,8 +206,15 @@ func runDoctor(args []string) error {
 		fmt.Printf("[ OK ] %s\n", name)
 	}
 
-	check("docker CLI reachable", exec.Command("docker", "version").Run())
-	check("docker can run privileged, resource-limited containers", checkDockerResourceLimits())
+	// The engine `clux host start` would use (it starts or sets one up).
+	st := engine.New(engine.Options{}).Detect(context.Background())
+	engine.Use(st.Endpoint)
+	if st.Running {
+		check("Docker engine: "+st.Line(), nil)
+		check("docker can run privileged, resource-limited containers", checkDockerResourceLimits())
+	} else {
+		check("Docker engine", fmt.Errorf("%s; `clux host start` (or `clux engine start`) starts or sets one up", st.Line()))
+	}
 
 	cfg, cfgErr := config.Load()
 	check("credentials configured", cfgErr)
@@ -242,7 +254,7 @@ func runDoctor(args []string) error {
 // failure mode would otherwise only surface the first time a user tries to
 // start a workspace, not here at doctor time where it's actionable.
 func checkDockerResourceLimits() error {
-	out, err := exec.Command("docker", "run", "--rm", "--privileged", "--cgroupns", "private",
+	out, err := engine.Command(context.Background(), "run", "--rm", "--privileged", "--cgroupns", "private",
 		"--cpus", "0.1", "--memory", "64m", "busybox", "true").CombinedOutput()
 	if err == nil {
 		return nil

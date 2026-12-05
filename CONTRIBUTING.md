@@ -45,7 +45,7 @@ This repo's existing code is the style guide. Specifically:
   `internal/tunnel`, `internal/dockerhost`, `internal/dialproxy`,
   `internal/hostsession`, `internal/sysinfo`, `internal/egress`,
   `internal/native`, `internal/supervisor`, `internal/sidecarrt`,
-  `internal/apiclient`). Prefer
+  `internal/apiclient`, `internal/engine`). Prefer
   adding a new small package over growing an existing one into a grab bag.
 - No speculative abstraction — this codebase favors direct, readable code
   over extra layers of indirection added for flexibility nothing currently

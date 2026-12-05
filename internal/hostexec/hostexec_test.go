@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/eduardkumskyi/clux-cli/internal/engine"
 )
 
 const reqID = "0123456789abcdef0123456789abcdef"
@@ -94,6 +96,24 @@ func TestEnvAndStdin(t *testing.T) {
 	}
 	f := c.wait(t)
 	if got := strings.TrimSpace(f["output"].(string)); got != "[] 1 1" {
+		t.Fatalf("output %q", got)
+	}
+}
+
+// A plain `docker` in a host command reaches the clux-managed engine.
+func TestManagedEngineEnv(t *testing.T) {
+	engine.Use(engine.Endpoint{Kind: engine.KindManaged, Docker: "/e/k/bin/docker",
+		Env: []string{"DOCKER_HOST=unix:///e/vm/clux/docker.sock", "DOCKER_CONFIG=/e/docker-config"}})
+	t.Cleanup(func() { engine.Use(engine.Endpoint{}) })
+	c := newCollector()
+	e, _ := testExecutor(t, c)
+	// The login shell's profile may reorder PATH (macOS path_helper); the
+	// managed docker stays on it, and DOCKER_HOST points any docker there.
+	if err := e.Start(frame(`echo "$DOCKER_HOST $DOCKER_CONFIG"; case ":$PATH:" in *:/e/k/bin:*) echo on-path;; esac`, nil)); err != nil {
+		t.Fatal(err)
+	}
+	f := c.wait(t)
+	if got := strings.TrimSpace(f["output"].(string)); got != "unix:///e/vm/clux/docker.sock /e/docker-config\non-path" {
 		t.Fatalf("output %q", got)
 	}
 }

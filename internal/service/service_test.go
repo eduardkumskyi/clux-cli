@@ -218,6 +218,17 @@ func TestSystemdUnitContent(t *testing.T) {
 	}
 }
 
+func TestNoEngineSetupReachesTheService(t *testing.T) {
+	m, _ := newManager(t, "linux")
+	if strings.Contains(m.SystemdUnit(), "--no-engine-setup") {
+		t.Fatal("flag present by default")
+	}
+	m.NoEngineSetup = true
+	if !strings.Contains(m.SystemdUnit(), `"--no-native-prompt" "--no-engine-setup"`) {
+		t.Fatalf("unit lacks the flag:\n%s", m.SystemdUnit())
+	}
+}
+
 func TestSystemdQuote(t *testing.T) {
 	if got := systemdQuote(`/a b/"x"/50%/$HOME\`); got != `"/a b/\"x\"/50%%/$$HOME\\"` {
 		t.Fatal(got)

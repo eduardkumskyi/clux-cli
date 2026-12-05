@@ -2,9 +2,27 @@ package dockerhost
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 )
+
+// TestStartEnsuresEngineFirst: a dead engine is repaired (or reported)
+// before any docker call of a workspace.start.
+func TestStartEnsuresEngineFirst(t *testing.T) {
+	calls := fakeStartDocker(t)
+	t.Cleanup(func() { EnsureEngine = nil })
+	EnsureEngine = func(context.Context) error { return errors.New("Docker engine not available: VM stopped") }
+	req := StartRequest{ContainerName: "clux-ws-9", VolumeName: "v", Image: "img", SidecarContainerPort: 9100}
+	if _, err := Start(context.Background(), req); err == nil || !strings.Contains(err.Error(), "VM stopped") || len(*calls) != 0 {
+		t.Fatalf("err=%v calls=%q", err, *calls)
+	}
+	ensured := 0
+	EnsureEngine = func(context.Context) error { ensured++; return nil }
+	if _, err := Start(context.Background(), req); err != nil || ensured != 1 {
+		t.Fatalf("err=%v ensured=%d", err, ensured)
+	}
+}
 
 // TestStartPassesSidecarSecret fakes runDocker (a package variable, so no
 // docker binary is needed on any CI OS) and checks the `docker run` line.
