@@ -36,7 +36,7 @@ func setupEngine(ctx context.Context, interactive, disabled bool, logf func(stri
 	// then): start what is installed, never install or ask for a password.
 	keeper := &engine.Keeper{
 		New: func() *engine.Setup {
-			return engine.New(engine.Options{Disabled: disabled, Out: engine.LineWriter(logf), Logf: logf, BeforeReexec: beforeReexec})
+			return engine.New(engine.Options{Disabled: disabled, Out: engine.LineWriter(logf), Logf: logf, NoReexec: true})
 		},
 		Logf: logf,
 	}

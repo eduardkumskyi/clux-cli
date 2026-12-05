@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -18,6 +19,7 @@ import (
 // assert which engine was chosen, not only that something answered.
 type fakeSys struct {
 	t     *testing.T
+	mu    sync.Mutex // Keeper tests use the fake from two goroutines
 	calls []string
 	logs  []string
 	out   strings.Builder
@@ -27,6 +29,7 @@ type fakeSys struct {
 	permDenied bool              // the system daemon refuses this user
 	upAfter    map[string]string // command substring -> engine it brings up
 	failCmd    map[string]error
+	failOnce   map[string]error // like failCmd, for the first match only
 	files      map[string]bool
 	onPath     map[string]string
 	env        map[string]string
@@ -49,7 +52,7 @@ func newFake(t *testing.T, goos string) (*Setup, *fakeSys) {
 	t.Helper()
 	f := &fakeSys{
 		t: t, up: map[string]bool{}, osName: "Ubuntu 24.04 LTS", upAfter: map[string]string{},
-		failCmd: map[string]error{}, files: map[string]bool{}, onPath: map[string]string{},
+		failCmd: map[string]error{}, failOnce: map[string]error{}, files: map[string]bool{}, onPath: map[string]string{},
 		env: map[string]string{}, downloads: map[string][]byte{}, limaJSON: noMountsJSON,
 		group: groupInfo{user: "alice", primary: "alice"}, clock: time.Unix(1_700_000_000, 0),
 	}
@@ -64,13 +67,18 @@ func newFake(t *testing.T, goos string) (*Setup, *fakeSys) {
 	s.run = func(ctx context.Context, c cmdSpec) ([]byte, error) { return f.exec(s, c) }
 	s.stream = func(ctx context.Context, c cmdSpec) error { _, err := f.exec(s, c); return err }
 	s.lookPath = func(name string) (string, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		if p, ok := f.onPath[name]; ok {
 			return p, nil
 		}
 		return "", errors.New("not found")
 	}
 	s.exists = func(p string) bool {
-		if f.files[p] {
+		f.mu.Lock()
+		known := f.files[p]
+		f.mu.Unlock()
+		if known {
 			return true
 		}
 		if !strings.HasPrefix(p, s.root) { // never this machine's real apps
@@ -80,8 +88,13 @@ func newFake(t *testing.T, goos string) (*Setup, *fakeSys) {
 		return err == nil
 	}
 	s.getenv = func(k string) string { return f.env[k] }
-	s.now = func() time.Time { return f.clock }
-	s.sleep = func(_ context.Context, d time.Duration) bool { f.clock = f.clock.Add(d); return true }
+	s.now = func() time.Time { f.mu.Lock(); defer f.mu.Unlock(); return f.clock }
+	s.sleep = func(_ context.Context, d time.Duration) bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.clock = f.clock.Add(d)
+		return true
+	}
 	s.download = func(ctx context.Context, url string, w io.Writer) error {
 		f.calls = append(f.calls, "GET "+url)
 		b, ok := f.downloads[url]
@@ -101,9 +114,13 @@ func newFake(t *testing.T, goos string) (*Setup, *fakeSys) {
 	return s, f
 }
 
-func answer(s *Setup, text string) { s.in = bufio.NewReader(strings.NewReader(text)) }
+func answer(s *Setup, text string) {
+	s.in, s.lines = bufio.NewReader(strings.NewReader(text)), nil
+}
 
 func (f *fakeSys) exec(s *Setup, c cmdSpec) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	line := c.String()
 	if len(c.args) > 0 && c.args[0] == "info" {
 		f.clock = f.clock.Add(f.probeCost)
@@ -130,6 +147,12 @@ func (f *fakeSys) exec(s *Setup, c cmdSpec) ([]byte, error) {
 		return []byte("Cannot connect to the Docker daemon at unix:///var/run/docker.sock"), errors.New("exit status 1")
 	}
 	f.calls = append(f.calls, line)
+	for sub, err := range f.failOnce {
+		if strings.Contains(line, sub) {
+			delete(f.failOnce, sub)
+			return []byte("boom"), err
+		}
+	}
 	for sub, err := range f.failCmd {
 		if strings.Contains(line, sub) {
 			return []byte("boom"), err
@@ -163,6 +186,8 @@ func (f *fakeSys) exec(s *Setup, c cmdSpec) ([]byte, error) {
 }
 
 func (f *fakeSys) has(sub string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, c := range f.calls {
 		if strings.Contains(c, sub) {
 			return true
@@ -172,6 +197,8 @@ func (f *fakeSys) has(sub string) bool {
 }
 
 func (f *fakeSys) count(sub string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	n := 0
 	for _, c := range f.calls {
 		if strings.Contains(c, sub) {
@@ -399,21 +426,149 @@ func TestMountCheckFailsClosed(t *testing.T) {
 	}
 }
 
+// A VM that never started (no marker), fails to start, and that Lima does
+// not consider a usable instance is an interrupted create: recreated.
 func TestHalfBuiltVMIsRecreated(t *testing.T) {
+	for _, status := range []string{"Uninitialized", "Broken", ""} {
+		s, f := newFake(t, "darwin")
+		installManagedFiles(t, s, installKey)
+		existingVM(t, s)
+		_ = os.Remove(s.vmReady())
+		f.failOnce["colima start"] = errors.New("exit status 1")
+		f.upAfter["colima start"] = "managed"
+		f.limaJSON = `{"name":"colima-clux","status":"` + status + `","config":{}}`
+		if _, err := s.Ensure(context.Background()); err != nil {
+			t.Fatalf("%q: %v", status, err)
+		}
+		del := filepath.Join(s.root, installKey, "bin", "colima") + " delete --profile clux --force"
+		if !f.has(del) || !f.has("--vm-type vz") || !f.logged("recreating") {
+			t.Fatalf("%q: calls = %q", status, f.calls)
+		}
+		if _, err := os.Stat(s.vmReady()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Without a marker but starting fine (a slow first boot that timed out
+// before, or a VM from a CLI that wrote no marker): kept, marked.
+func TestUnmarkedVMThatStartsIsKept(t *testing.T) {
 	s, f := newFake(t, "darwin")
 	installManagedFiles(t, s, installKey)
 	existingVM(t, s)
-	_ = os.Remove(s.vmReady()) // the first start never finished
+	_ = os.Remove(s.vmReady())
 	f.upAfter["colima start"] = "managed"
 	if _, err := s.Ensure(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	del := filepath.Join(s.root, installKey, "bin", "colima") + " delete --profile clux --force"
-	if !f.has(del) || !f.has("--vm-type vz") || !f.logged("recreating") {
+	if f.has("delete") || f.has("--vm-type") {
 		t.Fatalf("calls = %q", f.calls)
 	}
 	if _, err := os.Stat(s.vmReady()); err != nil {
+		t.Fatal("marker not written:", err)
+	}
+}
+
+// A stopped Lima instance may hold workspace data: a failing start never
+// deletes it, it points at reset.
+func TestUnmarkedStoppedVMIsNeverDeleted(t *testing.T) {
+	s, f := newFake(t, "darwin")
+	installManagedFiles(t, s, installKey)
+	existingVM(t, s)
+	_ = os.Remove(s.vmReady())
+	f.failCmd["colima start"] = errors.New("exit status 1")
+	f.limaJSON = `{"name":"colima-clux","status":"Stopped","config":{}}`
+	_, err := s.Ensure(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "clux engine reset") || f.has("delete") {
+		t.Fatalf("err=%v calls=%q", err, f.calls)
+	}
+}
+
+// The marker is written as soon as colima start succeeded with a safe VM,
+// before waiting for Docker: a slow first boot is not a half-built VM.
+func TestMarkerWrittenBeforeDockerAnswers(t *testing.T) {
+	s, _ := newFake(t, "darwin")
+	installManagedFiles(t, s, installKey)
+	_, err := s.Ensure(context.Background()) // Docker never answers
+	if err == nil || !strings.Contains(err.Error(), "does not answer") {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Stat(s.vmReady()); err != nil {
+		t.Fatal("marker missing after a successful colima start:", err)
+	}
+}
+
+// Another clux holds the engine lock: wait, and use the VM it started
+// instead of starting (or deleting) it again.
+func TestVMLockWaitsForOtherProcess(t *testing.T) {
+	s, f := newFake(t, "darwin")
+	installManagedFiles(t, s, installKey)
+	existingVM(t, s)
+	other, err := os.OpenFile(filepath.Join(s.root, ".lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if busy, err := tryFlock(other); busy || err != nil {
+		t.Fatalf("lock: %v %v", busy, err)
+	}
+	waits := 0
+	s.sleep = func(_ context.Context, d time.Duration) bool {
+		f.clock = f.clock.Add(d)
+		if waits++; waits == 3 { // the other clux finishes its start
+			f.up["managed"] = true
+			other.Close()
+		}
+		return true
+	}
+	e, err := s.startManaged(context.Background(), installKey)
+	if err != nil || e.Kind != KindManaged || f.has("colima") || !f.logged("Another clux") {
+		t.Fatalf("e=%+v err=%v calls=%q", e, err, f.calls)
+	}
+}
+
+func TestVMLockGivesUp(t *testing.T) {
+	s, f := newFake(t, "darwin")
+	installManagedFiles(t, s, installKey)
+	existingVM(t, s)
+	other, err := os.OpenFile(filepath.Join(s.root, ".lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if busy, err := tryFlock(other); busy || err != nil {
+		t.Fatalf("lock: %v %v", busy, err)
+	}
+	if _, err := s.startManaged(context.Background(), installKey); err == nil || !strings.Contains(err.Error(), "too long") || f.has("colima") {
+		t.Fatalf("err=%v calls=%q", err, f.calls)
+	}
+	answer(s, "y\n")
+	if err := s.Reset(context.Background()); err == nil || f.has("delete") {
+		t.Fatalf("reset ran under another process's lock: err=%v calls=%q", err, f.calls)
+	}
+}
+
+// Ctrl+C at a question: no answer is waited for.
+func TestConfirmIsCancellable(t *testing.T) {
+	s, _ := newFake(t, "darwin")
+	r, w := io.Pipe()
+	defer w.Close()
+	s.in, s.lines = r, nil
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan bool)
+	go func() { done <- s.confirm(ctx, "Delete?", true) }()
+	cancel()
+	select {
+	case yes := <-done:
+		if yes {
+			t.Fatal("cancelled question answered yes")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("confirm ignored the cancellation")
+	}
+	// The reader stays usable for a later question.
+	go func() { _, _ = io.WriteString(w, "y\n") }()
+	if !s.confirm(context.Background(), "Again?", false) {
+		t.Fatal("later answer lost")
 	}
 }
 
@@ -566,6 +721,18 @@ func TestOptOut(t *testing.T) {
 	existingVM(t, s)
 	if e, err := s.Ensure(context.Background()); e.Kind != KindManaged || !isHint(err, "clux engine start") || f.has("colima") {
 		t.Fatalf("e=%+v err=%v calls=%q", e, err, f.calls)
+	}
+	// ...and an engine that answers is used, with a warning that the
+	// managed VM's workspaces are not on it.
+	f.up["system"], f.osName = true, "Docker Desktop"
+	e, err := s.Ensure(context.Background())
+	if err != nil || e.Kind != KindDesktop || f.has("colima") || !f.logged("not visible") {
+		t.Fatalf("e=%+v err=%v calls=%q logs=%q", e, err, f.calls, f.logs)
+	}
+	// A running managed engine still wins.
+	f.up["managed"] = true
+	if e, _ := s.Ensure(context.Background()); e.Kind != KindManaged {
+		t.Fatalf("e = %+v", e)
 	}
 }
 

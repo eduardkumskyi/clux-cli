@@ -53,7 +53,7 @@ func TestLinuxFreshInstall(t *testing.T) {
 		t.Fatalf("no announcement/question: logs=%q out=%q", f.logs, f.out.String())
 	}
 	// First restart keeps the primary group: sg docker -> sg alice -> clux.
-	want := []string{"/usr/bin/sg", "docker", "-c", `exec /usr/bin/sg alice -c 'exec /usr/local/bin/clux host start'`}
+	want := []string{"/usr/bin/sg", "docker", "-c", `if /usr/bin/sg alice -c true; then exec /usr/bin/sg alice -c 'exec /usr/local/bin/clux host start'; else exec env CLUX_ENGINE_REEXEC=2 /usr/local/bin/clux host start; fi`}
 	if strings.Join(f.reexecArgv, "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("argv = %q", f.reexecArgv)
 	}
@@ -257,7 +257,7 @@ func TestLinuxGroupAddedButSessionOldReexecsWithoutSudo(t *testing.T) {
 	if !errors.Is(err, errReexeced) || f.has("sudo") {
 		t.Fatalf("err=%v calls=%q", err, f.calls)
 	}
-	if got := f.reexecArgv[3]; got != "exec /usr/bin/sg alice -c 'exec /usr/local/bin/clux host start --foreground --no-native-prompt'" {
+	if got := f.reexecArgv[3]; !strings.Contains(got, "then exec /usr/bin/sg alice -c 'exec /usr/local/bin/clux host start --foreground --no-native-prompt'; else") {
 		t.Fatalf("argv = %q", got)
 	}
 }

@@ -134,7 +134,7 @@ const getDockerURL = "https://get.docker.com"
 
 func (s *Setup) installLinux(ctx context.Context) error {
 	s.say("Docker is not installed. clux can install Docker Engine with Docker's official install script (%s), start it, and let you use it without sudo (adds you to the docker group). sudo asks for your password; it usually takes 1-3 minutes.", getDockerURL)
-	if !s.confirm("Install Docker Engine now?", true) {
+	if !s.confirm(ctx, "Install Docker Engine now?", true) {
 		return &HintError{Msg: "Docker not installed (you said no); container workspaces need it: run `clux host start` again to install it, or install Docker yourself (https://docs.docker.com/engine/install/)"}
 	}
 	f, err := os.CreateTemp(s.tmpDir, "clux-get-docker-*.sh")
@@ -199,6 +199,10 @@ func (s *Setup) joinDockerGroup(ctx context.Context, cause error) error {
 	if s.reexecLevel >= 2 {
 		return &HintError{Msg: "Docker still refuses this user after joining the docker group; log out and back in (or reboot), then run `clux host start` again"}
 	}
+	if s.noReexec {
+		// A repair inside the running host must not replace it.
+		return &HintError{Msg: "Docker refuses this clux process: you are in the docker group, but this process started before that; restart it (`clux host stop` then `clux host start`, or log out and back in)"}
+	}
 	sg, err := s.lookPath("sg")
 	if err != nil {
 		return &HintError{Msg: "You were added to the docker group; log out and back in (or run `newgrp docker`), then run `clux host start` again"}
@@ -223,18 +227,28 @@ func (s *Setup) joinDockerGroup(ctx context.Context, cause error) error {
 	return nil
 }
 
-// sgArgv is `sg docker -c 'exec <self> <args...>'`, or with primary,
-// `sg docker -c 'exec sg <primary> -c "exec <self> <args...>"'`. sg runs
-// its command with /bin/sh, so every word is single-quoted, and exec
-// leaves no shell behind.
+// sgArgv is `sg docker -c 'exec <self> <args...>'`, or with primary:
+//
+//	sg docker -c 'if sg <primary> -c true; then
+//	    exec sg <primary> -c "exec <self> <args...>"
+//	else exec env CLUX_ENGINE_REEXEC=2 <self> <args...>; fi'
+//
+// The inner sg is tried with `true` first: once exec'd, a failing sg could
+// no longer fall back, and `sg ... || <self>` would rerun clux whenever
+// clux itself exits non-zero. If it fails, clux runs with docker as its
+// primary group (the level-2 form). sg runs its command with /bin/sh, so
+// every word is single-quoted, and exec leaves no shell behind.
 func sgArgv(sg, primary, self string, args []string) []string {
 	words := make([]string, 0, len(args)+1)
 	for _, a := range append([]string{self}, args...) {
 		words = append(words, shellQuote(a))
 	}
-	cmd := "exec " + strings.Join(words, " ")
+	run := strings.Join(words, " ")
+	cmd := "exec " + run
 	if primary != "" {
-		cmd = "exec " + shellQuote(sg) + " " + shellQuote(primary) + " -c " + shellQuote(cmd)
+		inner := shellQuote(sg) + " " + shellQuote(primary)
+		cmd = "if " + inner + " -c true; then exec " + inner + " -c " + shellQuote("exec "+run) +
+			"; else exec env " + reexecEnv + "=2 " + run + "; fi"
 	}
 	return []string{sg, "docker", "-c", cmd}
 }

@@ -35,6 +35,9 @@ type Options struct {
 	// BeforeReexec runs right before the process is replaced by itself
 	// under `sg docker` (Linux): flush logs.
 	BeforeReexec func()
+	// NoReexec: never replace the process (a repair inside a running host,
+	// engine.Keeper); a missing docker group is reported instead.
+	NoReexec bool
 }
 
 // HintError is a condition the user resolves (a terminal run, an install
@@ -97,9 +100,11 @@ type Setup struct {
 	key          string
 	assets       map[string][]asset
 	out          io.Writer
-	in           *bufio.Reader
+	in           io.Reader
+	lines        chan lineRead // started on the first question
 	logf         func(string, ...any)
 	beforeReexec func()
+	noReexec     bool
 	reexecLevel  int
 
 	// run captures a command's output (probes, quick commands).
@@ -141,9 +146,10 @@ func New(o Options) *Setup {
 		key:          installKey,
 		assets:       pinnedAssets,
 		out:          o.Out,
-		in:           bufio.NewReader(in),
+		in:           in,
 		logf:         o.Logf,
 		beforeReexec: o.BeforeReexec,
+		noReexec:     o.NoReexec,
 		reexecLevel:  reexecLevel,
 		lookPath:     exec.LookPath,
 		exists:       func(p string) bool { _, err := os.Stat(p); return err == nil },
@@ -270,15 +276,51 @@ func userGroup(name string) (groupInfo, error) {
 	return gi, nil
 }
 
-// confirm asks a [Y/n] question on the terminal; no answer (EOF) is no.
-func (s *Setup) confirm(question string, defaultYes bool) bool {
+type lineRead struct {
+	line string
+	err  error
+}
+
+// readLine reads one answer, giving up when ctx ends (Ctrl+C at a
+// question). The terminal is read by one goroutine for the life of the
+// Setup, so a question left unanswered never races a later one.
+func (s *Setup) readLine(ctx context.Context) (string, error) {
+	if s.lines == nil {
+		lines, in := make(chan lineRead), s.in
+		s.lines = lines
+		go func() {
+			r := bufio.NewReader(in)
+			for {
+				line, err := r.ReadString('\n')
+				lines <- lineRead{line, err}
+				if err != nil {
+					return
+				}
+			}
+		}()
+	}
+	select {
+	case l := <-s.lines:
+		return l.line, l.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+// confirm asks a yes/no question on the terminal; no answer (EOF) and
+// Ctrl+C are no.
+func (s *Setup) confirm(ctx context.Context, question string, defaultYes bool) bool {
 	hint := "[Y/n]"
 	if !defaultYes {
 		hint = "[y/N]"
 	}
 	fmt.Fprintf(s.out, "%s %s ", question, hint)
 	for {
-		line, err := s.in.ReadString('\n')
+		line, err := s.readLine(ctx)
+		if ctx.Err() != nil {
+			fmt.Fprintln(s.out)
+			return false
+		}
 		switch strings.ToLower(strings.TrimSpace(line)) {
 		case "y", "yes":
 			return true
@@ -427,11 +469,7 @@ func (s *Setup) systemEndpoint() Endpoint {
 func (s *Setup) Ensure(ctx context.Context) (Endpoint, error) {
 	if s.goos == "darwin" && s.managedChosen() {
 		if s.disabled {
-			e := s.managedEndpointOrNone()
-			if _, st, err := s.probe(ctx, e); st != stateOK {
-				return e, &HintError{Msg: fmt.Sprintf("the clux Docker engine is not running (%v); engine setup is off (--no-engine-setup / %s): start it with `clux engine start`", err, EnvDisable)}
-			}
-			return e, nil
+			return s.ensureDisabledManaged(ctx)
 		}
 		return s.ensureManaged(ctx)
 	}
@@ -453,6 +491,23 @@ func (s *Setup) Ensure(ctx context.Context) (Endpoint, error) {
 		return sys, &HintError{Msg: windowsHint}
 	}
 	return sys, &HintError{Msg: fmt.Sprintf("Docker engine not reachable (%v); automatic setup is not available on %s, install Docker yourself", err, s.goos)}
+}
+
+// ensureDisabledManaged: --no-engine-setup means "start nothing, use what
+// answers": the managed engine if it runs, else an engine that answers
+// (with a warning: workspaces in the managed VM are not visible there).
+func (s *Setup) ensureDisabledManaged(ctx context.Context) (Endpoint, error) {
+	e := s.managedEndpointOrNone()
+	if _, st, _ := s.probe(ctx, e); st == stateOK {
+		return e, nil
+	}
+	sys := s.systemEndpoint()
+	if i, st, _ := s.probe(ctx, sys); st == stateOK {
+		sys.Kind = kindFromOS(i.OS)
+		s.say("WARNING: using %s because engine setup is off (--no-engine-setup / %s) and the clux Docker engine is stopped; workspaces created in the clux engine's VM are not visible on it until `clux engine start`", sys.Kind.Label(), EnvDisable)
+		return sys, nil
+	}
+	return e, &HintError{Msg: fmt.Sprintf("no Docker engine is running and engine setup is off (--no-engine-setup / %s): start Docker yourself, or the clux engine with `clux engine start`", EnvDisable)}
 }
 
 // managedEndpointOrNone is the managed endpoint of the best install, or of
@@ -619,6 +674,40 @@ const vmDiskGiB = 100 // a sparse file: only what is used takes space
 
 const resetHint = "`clux engine reset` deletes and recreates the VM (workspace volumes inside it are lost)"
 
+// lockVM serializes everything that starts, creates or deletes the managed
+// VM across clux processes (`clux host start`, the service, `clux engine
+// start|reset`): a second one waits instead of, say, deleting the VM the
+// first is still creating. Wait is bounded by colimaLimit (a first start).
+func (s *Setup) lockVM(ctx context.Context) (func(), error) {
+	if err := os.MkdirAll(s.root, 0o755); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(s.root, ".lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	deadline := s.now().Add(colimaLimit)
+	said := false
+	for {
+		busy, err := tryFlock(f)
+		if err != nil {
+			f.Close()
+			return nil, fmt.Errorf("locking %s: %w", f.Name(), err)
+		}
+		if !busy {
+			return func() { f.Close() }, nil // closing releases the lock
+		}
+		if !said {
+			s.say("Another clux is starting the clux Docker engine; waiting for it...")
+			said = true
+		}
+		if !s.now().Before(deadline) || !s.sleep(ctx, pollEvery) {
+			f.Close()
+			return nil, errors.New("another clux has been starting the clux Docker engine for too long; try again later")
+		}
+	}
+}
+
 func (s *Setup) startManaged(ctx context.Context, key string) (Endpoint, error) {
 	e := s.managedEndpoint(key)
 	for _, d := range []string{s.vmHome(), s.dockerCfg()} {
@@ -626,17 +715,83 @@ func (s *Setup) startManaged(ctx context.Context, key string) (Endpoint, error) 
 			return e, err
 		}
 	}
-	// A VM whose first start never finished (interrupted, crashed) holds
-	// no workspaces yet: recreate it instead of starting a broken one.
-	if s.exists(s.colimaYAML()) && !s.exists(s.vmReady()) {
+	unlock, err := s.lockVM(ctx)
+	if err != nil {
+		return e, err
+	}
+	defer unlock()
+	// Whoever held the lock may have started it meanwhile.
+	if i, st, _ := s.probe(ctx, e); st == stateOK {
+		s.markReady(key)
+		return e, s.useStarted(ctx, key, e, i)
+	}
+	err = s.colimaStart(ctx, key)
+	if err != nil && !s.exists(s.vmReady()) && s.exists(s.colimaYAML()) && s.halfBuilt(ctx, key) {
+		// Never fully started, and Lima says it is not a usable VM: an
+		// interrupted create. It holds no workspaces: recreate it.
 		s.say("The clux Docker engine's VM was never fully set up (an earlier first start was interrupted); recreating it...")
-		if err := s.stream(ctx, s.colimaCmd(key, "delete", "--profile", profile, "--force")); err != nil {
-			return e, fmt.Errorf("removing the half-built clux Docker engine VM: %w", err)
+		if derr := s.stream(ctx, s.colimaCmd(key, "delete", "--profile", profile, "--force")); derr != nil {
+			return e, fmt.Errorf("removing the half-built clux Docker engine VM: %w", derr)
+		}
+		err = s.colimaStart(ctx, key)
+	}
+	if err != nil {
+		if inst, ierr := s.limaInstance(ctx, key); ierr == nil && inst.Status == "Broken" {
+			return e, fmt.Errorf("starting the clux Docker engine: %w; its VM is broken (%s), %s", err, strings.Join(inst.Errors, "; "), resetHint)
+		}
+		return e, fmt.Errorf("starting the clux Docker engine (colima): %w; if this keeps happening, %s", err, resetHint)
+	}
+	if err := s.verifyNoMounts(ctx, key); err != nil {
+		_ = s.stream(ctx, s.colimaCmd(key, "stop", "--profile", profile))
+		return e, err
+	}
+	// colima start succeeded with a safe VM: it is a real VM from now on
+	// (written before waiting for Docker, so a slow first boot is never
+	// mistaken for a half-built VM later).
+	s.markReady(key)
+	i, st, err := s.waitReady(ctx, e, managedWait)
+	if st != stateOK {
+		return e, fmt.Errorf("the clux Docker engine started but Docker does not answer: %v; if this keeps happening, %s", err, resetHint)
+	}
+	return e, s.useStarted(ctx, key, e, i)
+}
+
+func (s *Setup) useStarted(ctx context.Context, key string, e Endpoint, i info) error {
+	s.say("Docker engine ready: %s (%s)", KindManaged.Label(), i)
+	if key == s.key {
+		s.pruneOld()
+	}
+	return nil
+}
+
+// markReady records that the VM started at least once (see vmReady).
+func (s *Setup) markReady(key string) {
+	if !s.exists(s.vmReady()) {
+		if err := os.WriteFile(s.vmReady(), []byte(key+"\n"), 0o600); err != nil {
+			s.say("could not write %s: %v", s.vmReady(), err)
 		}
 	}
-	first := !s.exists(s.colimaYAML())
+}
+
+// halfBuilt: Lima has no usable instance (none, or never initialized, or
+// broken). A stopped instance may hold data: never treated as half-built.
+func (s *Setup) halfBuilt(ctx context.Context, key string) bool {
+	inst, err := s.limaInstance(ctx, key)
+	if err != nil {
+		return strings.Contains(err.Error(), "no instance")
+	}
+	switch inst.Status {
+	case "", "Uninitialized", "Broken", "Installing":
+		return true
+	}
+	return false
+}
+
+// colimaStart runs `colima start`, with the creation flags when there is
+// no VM yet.
+func (s *Setup) colimaStart(ctx context.Context, key string) error {
 	args := []string{"start", "--profile", profile, "--activate=false"}
-	if first {
+	if !s.exists(s.colimaYAML()) {
 		memMB, _ := s.memMB()
 		cpus, mem := vmSize(s.numCPU, memMB)
 		args = append(args,
@@ -658,30 +813,7 @@ func (s *Setup) startManaged(ctx context.Context, key string) (Endpoint, error) 
 	}
 	cctx, cancel := context.WithTimeout(ctx, colimaLimit)
 	defer cancel()
-	if err := s.stream(cctx, s.colimaCmd(key, args...)); err != nil {
-		if inst, ierr := s.limaInstance(ctx, key); ierr == nil && inst.Status == "Broken" {
-			return e, fmt.Errorf("starting the clux Docker engine: %w; its VM is broken (%s), %s", err, strings.Join(inst.Errors, "; "), resetHint)
-		}
-		return e, fmt.Errorf("starting the clux Docker engine (colima): %w", err)
-	}
-	if err := s.verifyNoMounts(ctx, key); err != nil {
-		_ = s.stream(ctx, s.colimaCmd(key, "stop", "--profile", profile))
-		return e, err
-	}
-	i, st, err := s.waitReady(ctx, e, managedWait)
-	if st != stateOK {
-		return e, fmt.Errorf("the clux Docker engine started but Docker does not answer: %v; if this keeps happening, %s", err, resetHint)
-	}
-	if first {
-		if err := os.WriteFile(s.vmReady(), []byte(key+"\n"), 0o600); err != nil {
-			return e, err
-		}
-	}
-	s.say("Docker engine ready: %s (%s)", KindManaged.Label(), i)
-	if key == s.key {
-		s.pruneOld()
-	}
-	return e, nil
+	return s.stream(cctx, s.colimaCmd(key, args...))
 }
 
 // limaInst is the part of `limactl list --json` clux reads.
@@ -755,9 +887,14 @@ func (s *Setup) Reset(ctx context.Context) error {
 		return errors.New("`clux engine reset` asks for confirmation: run it in a terminal")
 	}
 	fmt.Fprintln(s.out, "This deletes the clux Docker engine's VM with everything in it: the containers and the volumes of every workspace on this computer (their files are lost). The next `clux host start` creates a fresh VM.")
-	if !s.confirm("Delete the VM?", false) {
+	if !s.confirm(ctx, "Delete the VM?", false) {
 		return errors.New("not deleted")
 	}
+	unlock, err := s.lockVM(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if err := s.stream(ctx, s.colimaCmd(key, "delete", "--profile", profile, "--force")); err != nil {
 		return fmt.Errorf("deleting the VM: %w", err)
 	}

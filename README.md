@@ -131,8 +131,11 @@ nothing has to be installed besides the CLI.
   would hide them. The CLI's own docker calls (and host commands the backend
   runs) use that engine's docker binary and socket
   (`~/.clux/engine/vm/clux/docker.sock`); your own `docker` command and
-  `~/.docker` are not touched. A VM whose first start was interrupted is
-  recreated automatically. `clux engine stop` stops the VM; `clux engine
+  `~/.docker` are not touched. Only one clux at a time starts, creates or
+  deletes the VM (a lock in `~/.clux/engine`). A VM whose first start was
+  interrupted (it never started, fails to start, and Lima reports no usable
+  instance) is recreated automatically; any other VM that fails to start is
+  left alone, since it may hold workspaces. `clux engine stop` stops the VM; `clux engine
   reset` deletes it after asking (the volumes of every workspace in it are
   lost); deleting `~/.clux/engine` removes everything.
 - **Linux, a Docker engine is already there:** it is started, never
@@ -169,7 +172,10 @@ under the group too. If the setup fails, the error is logged with a retry
 hint and the host stays online (on a Mac the native runtime may still
 serve workspaces). Manage Docker yourself? Pass `--no-engine-setup` (a
 background service installed by that run gets it too) or set
-`CLUX_NO_ENGINE_SETUP=1`.
+`CLUX_NO_ENGINE_SETUP=1`: clux then starts and installs nothing and uses
+whatever engine answers (if the clux-managed VM is stopped and another
+engine runs, it uses that one and warns that the VM's workspaces are not
+on it).
 
 ## Background service
 
