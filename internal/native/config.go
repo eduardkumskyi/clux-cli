@@ -347,7 +347,7 @@ func (c *Config) NextSlotNumber() int {
 }
 
 // WithSlot returns a copy of c with s added to the pool (and no longer
-// retired).
+// retired), at the format version that can hold it.
 func (c *Config) WithSlot(s Slot) *Config {
 	next := *c
 	next.Slots = make([]Slot, 0, len(c.Slots)+1)
@@ -368,11 +368,14 @@ func (c *Config) WithSlot(s Slot) *Config {
 			next.Retired = append(next.Retired, r)
 		}
 	}
+	next.Version = next.FormatVersion()
 	return &next
 }
 
 // WithoutSlot returns a copy of c without slot n; retire keeps its account
-// in Retired (it could not be deleted).
+// in Retired (it could not be deleted). The copy carries the format version
+// that can hold it: removing a slot from a dense version-2 pool leaves a gap,
+// which needs version 3.
 func (c *Config) WithoutSlot(n int, retire bool) *Config {
 	next := *c
 	next.Slots = nil
@@ -385,6 +388,7 @@ func (c *Config) WithoutSlot(n int, retire bool) *Config {
 			next.Retired = append(append([]Slot(nil), c.Retired...), s)
 		}
 	}
+	next.Version = next.FormatVersion()
 	return &next
 }
 
