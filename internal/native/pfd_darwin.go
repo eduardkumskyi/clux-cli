@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -93,7 +94,25 @@ func RunPFD(ctx context.Context, opts PFDOptions) error {
 		case <-restart:
 			return stop("restarting onto the updated binary")
 		case r := <-reconf:
-			err := d.reconfigure(r.cfg.AgentUIDs(), ls)
+			if r.gaveUp != nil && r.gaveUp.Load() {
+				r.done <- errors.New("dropped: the caller gave up")
+				continue
+			}
+			uids := []int(nil)
+			if r.cfg == nil {
+				// Resync: whatever native.json says now (a timed-out
+				// change was rolled back there).
+				cur, lerr := LoadConfig()
+				if lerr != nil {
+					logf("pf: resync: %v", lerr)
+					r.done <- lerr
+					continue
+				}
+				uids = cur.AgentUIDs()
+			} else {
+				uids = r.cfg.AgentUIDs()
+			}
+			err := d.reconfigure(uids, ls)
 			d.writeStatus()
 			if err != nil {
 				logf("pf: %v", err)
@@ -134,8 +153,9 @@ func RunPFD(ctx context.Context, opts PFDOptions) error {
 func pfReconfigurer(ctx context.Context, reconf chan<- pfReconfig, send, wait time.Duration) func(*Config) error {
 	return func(next *Config) error {
 		done := make(chan error, 1)
+		gaveUp := &atomic.Bool{}
 		select {
-		case reconf <- pfReconfig{cfg: next, done: done}:
+		case reconf <- pfReconfig{cfg: next, done: done, gaveUp: gaveUp}:
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(send):
@@ -147,6 +167,17 @@ func pfReconfigurer(ctx context.Context, reconf chan<- pfReconfig, send, wait ti
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(wait):
+			// The caller rolls native.json back. If the loop has not taken
+			// the set up yet it drops it; if it is applying it (a hung
+			// pfctl), a resync queued behind loads native.json as it is
+			// then, so pf never stays on the abandoned set.
+			gaveUp.Store(true)
+			go func() {
+				select {
+				case reconf <- pfReconfig{done: make(chan error, 1)}:
+				case <-ctx.Done():
+				}
+			}()
 			return errors.New("the pf daemon did not finish loading the new slot set in time")
 		}
 	}
@@ -155,8 +186,10 @@ func pfReconfigurer(ctx context.Context, reconf chan<- pfReconfig, send, wait ti
 // pfReconfig is a new slot set for the pf loop; done gets nil once pf
 // holds rules for it (and the status says so), else why not.
 type pfReconfig struct {
-	cfg  *Config
+	cfg  *Config // nil: resync with native.json
 	done chan error
+	// gaveUp: the caller stopped waiting (and rolled back); drop it.
+	gaveUp *atomic.Bool
 }
 
 // reconfigure loads the rules for a new agent uid set. Only when pf really

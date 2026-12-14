@@ -87,14 +87,19 @@ func Install(opts InstallOptions) (err error) {
 // the returned func is called (install and uninstall must finish their
 // steps, or the pf daemon stays down); each one received is reported.
 func holdSignals(out io.Writer) func() {
+	sigs := []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP}
 	ch := make(chan os.Signal, 4)
-	signal.Notify(ch, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	signal.Notify(ch, sigs...)
 	done := make(chan struct{})
 	go func() {
 		for {
 			select {
 			case sig := <-ch:
-				fmt.Fprintf(out, "[INFO] %v received: finishing first, so the native runtime is not left half set up\n", sig)
+				// A second one gets the default handling back: a user waiting
+				// on a stuck step (another install's lock) can force the exit.
+				fmt.Fprintf(out, "[INFO] %v received: finishing first, so the native runtime is not left half set up (send it again to exit now)\n", sig)
+				signal.Reset(sigs...)
+				return
 			case <-done:
 				return
 			}
@@ -803,8 +808,8 @@ func wipeForRemoval(s Slot, logf func(string, ...any)) error {
 // stopSlot stops slot n's supervisor, removes what its user scheduled
 // (crontab, at jobs) and kills every process of the user, launchd user/gui
 // domains included, until none comes back.
-func stopSlot(n, uid int) {
-	purgeUID(Slot{N: n, User: SlotUser(n), UID: uid}, func(string, ...any) {})
+func stopSlot(n, uid, gid int) error {
+	return purgeUID(Slot{N: n, User: SlotUser(n), UID: uid, GID: gid}, func(string, ...any) {})
 }
 
 // bootstrapDaemon (re)writes a LaunchDaemon plist and (re)loads it.
@@ -965,13 +970,14 @@ func Uninstall(opts UninstallOptions) error {
 		defer unlock()
 	}
 	if err := stopPFDaemon(); err != nil {
-		return err
+		warn("%v; continuing (it is booted out)", err)
 	}
 	cfg, _ := LoadConfig()
 
 	// Every supervisor (slots and the legacy one) and every agent process.
 	_, _ = run("/bin/launchctl", "bootout", "system/"+SupervisorLabelPrefix)
-	var accounts []string
+	var accounts, stuck []string
+	var swept []Slot // every slot and retired account: setuid/setgid sweep before deletion
 	for n := 1; n <= MaxSlots; n++ {
 		uid, ok := dsID("/Users/"+SlotUser(n), "UniqueID")
 		if !ok && cfg != nil {
@@ -983,8 +989,14 @@ func Uninstall(opts UninstallOptions) error {
 		if !ok && plistErr != nil {
 			continue
 		}
-		stopSlot(n, uid)
+		gid, _ := dsID("/Groups/"+SlotUser(n), "PrimaryGroupID")
+		if err := stopSlot(n, uid, gid); err != nil {
+			stuck = append(stuck, fmt.Sprintf("%s: %v", SlotUser(n), err))
+		}
 		accounts = append(accounts, SlotUser(n))
+		if inIDRange(uid) {
+			swept = append(swept, Slot{N: n, User: SlotUser(n), UID: uid, GID: gid})
+		}
 	}
 	if uid, ok := dsID("/Users/"+LegacyAgentUser, "UniqueID"); ok && inIDRange(uid) {
 		killUser(uid)
@@ -994,6 +1006,14 @@ func Uninstall(opts UninstallOptions) error {
 	}
 	step("stopped the supervisors and every agent process")
 
+	if len(stuck) > 0 {
+		// pf keeps confining the slot uids (the anchor and our pf reference
+		// stay) while any of their processes is still alive.
+		for _, s := range stuck {
+			warn("could not stop every process of %s", s)
+		}
+		return fmt.Errorf("some agent processes would not stop; the pf rules stay in place. Re-run `sudo clux native uninstall` (a reboot ends them for good)")
+	}
 	_, _ = run("/sbin/pfctl", "-a", PFAnchor, "-F", "all")
 	if tok, err := readPFToken(); err == nil {
 		_, _ = run("/sbin/pfctl", "-X", tok)
@@ -1060,6 +1080,11 @@ func Uninstall(opts UninstallOptions) error {
 		fmt.Fprintf(out, "[INFO] workspace files kept root-only in %s (delete with `sudo rm -rf %s`, or uninstall with --purge)\n", SlotsDir, AgentRoot)
 	}
 
+	// No setuid/setgid file of a slot (or retired) account may outlive it:
+	// a uid freed here can go to another account later.
+	if len(swept) > 0 {
+		sweepSlotSetugid(&Config{Slots: swept}, func(f string, a ...any) { warn(f, a...) })
+	}
 	var manual []string
 	records := []string{}
 	for _, a := range accounts {

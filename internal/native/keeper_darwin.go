@@ -478,15 +478,13 @@ func impostorPIDs(uid, gid int) []int {
 
 // purgeUID is what removing a slot (shrinking, uninstall) needs: the
 // supervisor gone, nothing scheduled, nothing running.
-func purgeUID(s Slot, logf func(string, ...any)) {
+func purgeUID(s Slot, logf func(string, ...any)) error {
 	_, _ = run("/bin/launchctl", "bootout", "system/"+SupervisorLabel(s.N))
 	if !inIDRange(s.UID) {
-		return
+		return nil
 	}
 	purgeScheduled(s, logf)
-	if err := killUIDCompletely(s.UID, s.GID); err != nil {
-		logf("%v", err)
-	}
+	return killUIDCompletely(s.UID, s.GID)
 }
 
 // purgeScheduled removes the uid's crontab and at jobs.

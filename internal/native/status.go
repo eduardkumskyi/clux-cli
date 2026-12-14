@@ -50,6 +50,20 @@ func (s PFStatus) Active(now time.Time) bool {
 	return err == nil && s.Enabled && s.RulesLoaded && s.MainAnchor && now.Sub(t) < pfStatusStale && now.Sub(t) > -pfStatusStale
 }
 
+// Fresh reports whether the status was published recently (the pf daemon
+// is alive); a stale one says nothing about pf.
+func (s PFStatus) Fresh(now time.Time) bool {
+	t, err := time.Parse(time.RFC3339, s.Updated)
+	return err == nil && now.Sub(t) < pfStatusStale && now.Sub(t) > -pfStatusStale
+}
+
+// Uncovers reports, from a fresh status only, that pf does not confine uid
+// now: disabled, rules not loaded, the anchor not evaluated, or uid not in
+// them. A stale status (the daemon restarting) never does.
+func (s PFStatus) Uncovers(uid int, now time.Time) bool {
+	return s.Fresh(now) && (!s.Enabled || !s.RulesLoaded || !s.MainAnchor || !s.Covers(uid))
+}
+
 // Covers reports whether the loaded rules confine uid.
 func (s PFStatus) Covers(uid int) bool {
 	for _, u := range s.UIDs {

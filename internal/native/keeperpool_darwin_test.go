@@ -412,6 +412,11 @@ func TestGhostHealWaitsForTheInstallLock(t *testing.T) {
 		close(done)
 	}()
 	time.Sleep(200 * time.Millisecond)
+	// Waiting for the install, it does not hold the pool lock.
+	if !tk.k.pool.TryLock() {
+		t.Fatal("the pool lock is held while waiting for the install")
+	}
+	tk.k.pool.Unlock()
 	written.Store(true) // install writes the plists, then releases the lock
 	unlock()
 	<-done
@@ -433,6 +438,19 @@ func TestReconfigureWaitIsBounded(t *testing.T) {
 	}
 	if time.Since(start) > 2*time.Second {
 		t.Fatal("wait not bounded")
+	}
+	// The abandoned set is dropped by the loop, and a resync follows.
+	r := <-reconf
+	if r.gaveUp == nil || !r.gaveUp.Load() {
+		t.Fatal("abandoned request not marked")
+	}
+	select {
+	case rs := <-reconf:
+		if rs.cfg != nil {
+			t.Fatal("resync must reload native.json, not a fixed set")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no resync after giving up")
 	}
 	answered := make(chan pfReconfig, 1)
 	g := pfReconfigurer(context.Background(), answered, time.Second, time.Second)

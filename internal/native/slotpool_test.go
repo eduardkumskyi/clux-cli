@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func skipOnWindows(t *testing.T) {
@@ -286,5 +287,37 @@ func TestClassifyOrphans(t *testing.T) {
 		})
 	if !reflect.DeepEqual(adopt, []int{4, 5, 8, 9}) || !reflect.DeepEqual(drop, []int{6, 7}) {
 		t.Fatalf("adopt %v drop %v", adopt, drop)
+	}
+}
+
+// The supervisors' watchdog stops workspaces only on a fresh status that
+// shows pf not confining their uid; a stale one (the pf daemon restarting,
+// e.g. during an install) never counts.
+func TestPFStatusUncovers(t *testing.T) {
+	now := time.Now()
+	fresh := now.UTC().Format(time.RFC3339)
+	ok := PFStatus{Enabled: true, RulesLoaded: true, MainAnchor: true, UIDs: []int{431}, Updated: fresh}
+	if ok.Uncovers(431, now) {
+		t.Fatal("covered uid reported uncovered")
+	}
+	for name, mut := range map[string]func(*PFStatus){
+		"uid missing":      func(s *PFStatus) { s.UIDs = []int{432} },
+		"pf disabled":      func(s *PFStatus) { s.Enabled = false },
+		"no main anchor":   func(s *PFStatus) { s.MainAnchor = false },
+		"rules not loaded": func(s *PFStatus) { s.RulesLoaded = false },
+	} {
+		st := ok
+		mut(&st)
+		if !st.Uncovers(431, now) {
+			t.Errorf("%s: not reported", name)
+		}
+		st.Updated = now.Add(-time.Hour).UTC().Format(time.RFC3339)
+		if st.Uncovers(431, now) {
+			t.Errorf("%s on a stale status counted", name)
+		}
+		st.Updated = ""
+		if st.Uncovers(431, now) {
+			t.Errorf("%s on an unreadable time counted", name)
+		}
 	}
 }

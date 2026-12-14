@@ -66,13 +66,14 @@ type Options struct {
 	// slot (nil = it is). Default: the root pf daemon's status must be
 	// active and cover this slot's uid.
 	PFCheck func() error
-	// PFUncovered reports that pf is definitely in force but does not cover
-	// this slot's uid any more (an older installer rewrote the rules
-	// without it): running workspaces are then stopped. A status that is
+	// PFUncovered reports that a fresh pf status says pf does not confine
+	// this slot's uid now (disabled, rules or anchor not loaded, or the uid
+	// not in them -- an older installer rewrote the rules): running
+	// workspaces are then stopped. A status that is
 	// stale or unreadable (the pf daemon restarting) is not "uncovered":
 	// the kernel keeps the last rules. Default: from the pf status.
 	PFUncovered func() bool
-	// PFWatchEvery is how often PFUncovered is checked (default 5 s).
+	// PFWatchEvery is how often PFUncovered is checked (default 2 s).
 	PFWatchEvery time.Duration
 	// SlotClaim reports why workspace id may not start in this slot (nil =
 	// it may). Default: root's slot keeper must have recorded id as the
@@ -161,7 +162,7 @@ func NewServer(opts Options) (*Server, error) {
 		opts.PFUncovered = func() bool { return pfUncovered(uid) }
 	}
 	if opts.PFWatchEvery <= 0 {
-		opts.PFWatchEvery = 5 * time.Second
+		opts.PFWatchEvery = 2 * time.Second
 	}
 	if opts.SlotClaim == nil {
 		if opts.SkipUIDCheck {
@@ -206,10 +207,10 @@ func pfCheck(uid int) error {
 	return nil
 }
 
-// pfUncovered: the pf status is fresh and active, and does not cover uid.
+// pfUncovered: a fresh pf status says pf does not confine uid now.
 func pfUncovered(uid int) bool {
 	st, err := native.ReadPFStatus()
-	return err == nil && st.Active(time.Now()) && !st.Covers(uid)
+	return err == nil && st.Uncovers(uid, time.Now())
 }
 
 // watchPF stops every running workspace of the slot as soon as pf is in

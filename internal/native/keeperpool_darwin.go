@@ -93,16 +93,26 @@ func (k *keeper) healGhosts() {
 
 // healGhostsWhenUnlocked is healGhosts with the pool lock and then the
 // native config lock in dir held (pool changes take them in that order).
+// While another process (an install) holds the config lock, it does not
+// sit on the pool lock: it tries again shortly.
 func (k *keeper) healGhostsWhenUnlocked(dir string) {
-	k.pool.Lock()
-	defer k.pool.Unlock()
-	unlock, err := lockNativeConfig(dir)
-	if err != nil {
-		k.logf("slot keeper: %v; not checking for interrupted adds", err)
-		return
+	for {
+		k.pool.Lock()
+		unlock, ok, err := tryLockNativeConfig(dir)
+		if err != nil {
+			k.pool.Unlock()
+			k.logf("slot keeper: %v; not checking for interrupted adds", err)
+			return
+		}
+		if ok {
+			k.healGhosts()
+			unlock()
+			k.pool.Unlock()
+			return
+		}
+		k.pool.Unlock()
+		time.Sleep(250 * time.Millisecond)
 	}
-	defer unlock()
-	k.healGhosts()
 }
 
 func supervisorPlistExists(n int) bool {
@@ -448,6 +458,26 @@ func lockNativeConfig(dir string) (func(), error) {
 		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
 		f.Close()
 	}, nil
+}
+
+// tryLockNativeConfig is lockNativeConfig without waiting: ok is false
+// while another process holds the lock.
+func tryLockNativeConfig(dir string) (unlock func(), ok bool, err error) {
+	f, err := os.OpenFile(filepath.Join(dir, nativeLockFile), os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, false, fmt.Errorf("native config lock: %w", err)
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("native config lock: %w", err)
+	}
+	return func() {
+		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+		f.Close()
+	}, true, nil
 }
 
 // reconfigureTimeout bounds how long a pool change waits for the pf daemon
