@@ -126,8 +126,17 @@ const (
 	idRangeLo = 400
 	idRangeHi = 499
 
-	DefaultSlots = 4
-	MaxSlots     = 32
+	// DefaultSlots is the pool a first install creates. The pool grows on
+	// demand (the slot keeper adds a slot when a new workspace finds none
+	// free) and shrinks back when workspaces are deleted, down to MinSlots.
+	DefaultSlots = 1
+	// MinSlots slots are always kept, even with no workspace: the
+	// capability probe and the sandbox self-check talk to a supervisor, and
+	// the first workspace then starts without waiting for a new account.
+	MinSlots = 1
+	// MaxSlots caps the pool (the uid range holds 100 ids, the groups need
+	// two): a hard limit on how many accounts the owner can make root create.
+	MaxSlots = 32
 
 	DefaultProxyPort = 47821
 )
@@ -165,8 +174,17 @@ type Config struct {
 	OwnerUID  int    `json:"owner_uid"`
 	OwnerUser string `json:"owner_user"`
 	OwnerHome string `json:"owner_home"`
-	// Slots are the agent users, Slots[i].N == i+1.
-	Slots      []Slot `json:"slots"`
+	// Slots are the agent users, sorted by N. Numbers may have gaps: a slot
+	// keeps its number for its whole life (its workspace's files live in
+	// SlotHome(N)), and a removed slot leaves its number free for the next
+	// one the pool adds.
+	Slots []Slot `json:"slots"`
+	// Retired are accounts of removed slots that macOS would not let root
+	// delete (deleting account records needs Full Disk Access). Nothing
+	// runs as them and they have no home, but pf keeps blocking their
+	// traffic and the setuid sweep keeps covering them; growing the pool
+	// reuses them first (same number, same uid).
+	Retired    []Slot `json:"retired_slots,omitempty"`
 	SlotsGID   int    `json:"slots_gid"`
 	CtlGID     int    `json:"ctl_gid"`
 	ProxyPort  int    `json:"proxy_port"`
@@ -177,8 +195,28 @@ type Config struct {
 	InstalledAt string `json:"installed_at"`
 }
 
-// configVersion 2 = slot pool (1 was the single shared _clux user).
-const configVersion = 2
+// Config versions: 1 was the single shared _clux user; 2 is the slot pool
+// numbered 1..N; 3 is a pool with gaps or retired accounts (elastic pool).
+// A config is written with the lowest version that can describe it
+// (FormatVersion), so a daemon that predates the elastic pool keeps
+// reading a dense pool and refuses (fails closed on) one it can't.
+const (
+	minConfigVersion = 2
+	configVersion    = 3
+)
+
+// FormatVersion is the version c must be written as.
+func (c *Config) FormatVersion() int {
+	if len(c.Retired) > 0 {
+		return configVersion
+	}
+	for i, s := range c.Slots {
+		if s.N != i+1 {
+			return configVersion
+		}
+	}
+	return minConfigVersion
+}
 
 // LoadConfig reads native.json. os.IsNotExist(err) means "not installed".
 func LoadConfig() (*Config, error) { return loadConfig(ConfigPath) }
@@ -192,7 +230,7 @@ func loadConfig(path string) (*Config, error) {
 	if err := json.Unmarshal(b, &c); err != nil {
 		return nil, fmt.Errorf("parsing %s: %w", path, err)
 	}
-	if c.Version < configVersion {
+	if c.Version < minConfigVersion {
 		return nil, fmt.Errorf("%s is from an older clux (single agent user); re-run `sudo clux native install`", path)
 	}
 	if err := c.Validate(); err != nil {
@@ -204,8 +242,10 @@ func loadConfig(path string) (*Config, error) {
 // Validate rejects a config the daemons must not act on.
 func (c *Config) Validate() error {
 	switch {
-	case c.Version != configVersion:
+	case c.Version < minConfigVersion || c.Version > configVersion:
 		return fmt.Errorf("unsupported config version %d", c.Version)
+	case c.Version < c.FormatVersion():
+		return fmt.Errorf("config version %d can't hold slot gaps or retired accounts (needs %d)", c.Version, c.FormatVersion())
 	case c.OwnerUID <= 0:
 		return fmt.Errorf("invalid owner_uid %d", c.OwnerUID)
 	case len(c.Slots) < 1 || len(c.Slots) > MaxSlots:
@@ -218,35 +258,134 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("invalid binary_path %q", c.BinaryPath)
 	}
 	uids, gids := map[int]bool{}, map[int]bool{c.SlotsGID: true, c.CtlGID: true}
-	for i, s := range c.Slots {
+	unique := func(what string, s Slot) error {
 		switch {
-		case s.N != i+1 || s.User != SlotUser(s.N):
-			return fmt.Errorf("slot %d: want n=%d user=%s, got n=%d user=%q", i, i+1, SlotUser(i+1), s.N, s.User)
+		case s.N < 1 || s.N > MaxSlots || s.User != SlotUser(s.N):
+			return fmt.Errorf("%s %d: want n in 1-%d and user %s, got user %q", what, s.N, MaxSlots, SlotUser(s.N), s.User)
 		case !inIDRange(s.UID) || !inIDRange(s.GID):
-			return fmt.Errorf("slot %d: uid %d / gid %d outside %d-%d", s.N, s.UID, s.GID, idRangeLo, idRangeHi)
+			return fmt.Errorf("%s %d: uid %d / gid %d outside %d-%d", what, s.N, s.UID, s.GID, idRangeLo, idRangeHi)
 		case s.UID == c.OwnerUID || uids[s.UID] || gids[s.GID]:
-			return fmt.Errorf("slot %d: uid %d / gid %d is not unique", s.N, s.UID, s.GID)
+			return fmt.Errorf("%s %d: uid %d / gid %d is not unique", what, s.N, s.UID, s.GID)
 		}
 		uids[s.UID], gids[s.GID] = true, true
+		return nil
+	}
+	for i, s := range c.Slots {
+		if i > 0 && s.N <= c.Slots[i-1].N {
+			return fmt.Errorf("slots out of order: %d after %d", s.N, c.Slots[i-1].N)
+		}
+		if err := unique("slot", s); err != nil {
+			return err
+		}
+	}
+	numbers := map[int]bool{}
+	for _, s := range c.Slots {
+		numbers[s.N] = true
+	}
+	for _, s := range c.Retired {
+		if numbers[s.N] {
+			return fmt.Errorf("retired slot %d is also an active slot", s.N)
+		}
+		numbers[s.N] = true
+		if err := unique("retired slot", s); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
 // Slot returns slot n.
 func (c *Config) Slot(n int) (Slot, bool) {
-	if n < 1 || n > len(c.Slots) {
-		return Slot{}, false
+	for _, s := range c.Slots {
+		if s.N == n {
+			return s, true
+		}
 	}
-	return c.Slots[n-1], true
+	return Slot{}, false
 }
 
-// AgentUIDs lists every slot uid.
+// AgentUIDs lists every uid pf must confine: the slots' and the retired
+// accounts' (an account that still exists is blocked even with nothing
+// running as it).
 func (c *Config) AgentUIDs() []int {
-	out := make([]int, len(c.Slots))
-	for i, s := range c.Slots {
-		out[i] = s.UID
+	out := make([]int, 0, len(c.Slots)+len(c.Retired))
+	for _, s := range c.Slots {
+		out = append(out, s.UID)
+	}
+	for _, s := range c.Retired {
+		out = append(out, s.UID)
 	}
 	return out
+}
+
+// NextSlotNumber is the number a new slot gets: a retired account's first
+// (it is reused as is), else the lowest number no slot has. 0: the pool is
+// full.
+func (c *Config) NextSlotNumber() int {
+	if len(c.Slots) >= MaxSlots {
+		return 0
+	}
+	if len(c.Retired) > 0 {
+		lowest := c.Retired[0].N
+		for _, s := range c.Retired[1:] {
+			if s.N < lowest {
+				lowest = s.N
+			}
+		}
+		return lowest
+	}
+	used := map[int]bool{}
+	for _, s := range c.Slots {
+		used[s.N] = true
+	}
+	for n := 1; n <= MaxSlots; n++ {
+		if !used[n] {
+			return n
+		}
+	}
+	return 0
+}
+
+// WithSlot returns a copy of c with s added to the pool (and no longer
+// retired).
+func (c *Config) WithSlot(s Slot) *Config {
+	next := *c
+	next.Slots = make([]Slot, 0, len(c.Slots)+1)
+	added := false
+	for _, have := range c.Slots {
+		if !added && s.N < have.N {
+			next.Slots = append(next.Slots, s)
+			added = true
+		}
+		next.Slots = append(next.Slots, have)
+	}
+	if !added {
+		next.Slots = append(next.Slots, s)
+	}
+	next.Retired = nil
+	for _, r := range c.Retired {
+		if r.N != s.N {
+			next.Retired = append(next.Retired, r)
+		}
+	}
+	return &next
+}
+
+// WithoutSlot returns a copy of c without slot n; retire keeps its account
+// in Retired (it could not be deleted).
+func (c *Config) WithoutSlot(n int, retire bool) *Config {
+	next := *c
+	next.Slots = nil
+	for _, s := range c.Slots {
+		if s.N != n {
+			next.Slots = append(next.Slots, s)
+			continue
+		}
+		if retire {
+			next.Retired = append(append([]Slot(nil), c.Retired...), s)
+		}
+	}
+	return &next
 }
 
 func inIDRange(id int) bool { return id >= idRangeLo && id <= idRangeHi }

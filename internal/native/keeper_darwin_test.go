@@ -48,7 +48,7 @@ func (tk *testKeeper) wipeCount() int {
 
 // newTestKeeper serves a keeper (fake wipe, state files in a temp dir) on a
 // socket; the test user is the owner and (for the root checks) trusted.
-func newTestKeeper(t *testing.T, owner int) *testKeeper {
+func newTestKeeper(t *testing.T, owner int, setup ...func(*keeper)) *testKeeper {
 	t.Helper()
 	old := trustedUIDs
 	trustedUIDs = []int{0, os.Getuid()}
@@ -75,6 +75,9 @@ func newTestKeeper(t *testing.T, owner int) *testKeeper {
 		return 5 << 30, nil
 	}
 	tk.k = k
+	for _, f := range setup {
+		f(k)
+	}
 	sock := filepath.Join(d, "k.sock")
 	l, err := net.Listen("unix", sock)
 	if err != nil {

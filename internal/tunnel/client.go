@@ -30,6 +30,7 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -154,6 +155,11 @@ type Session struct {
 	// LatestVersion is the newest clux release the backend knows of ("0.6.0"),
 	// from the register ack; "" when it didn't say (older backends).
 	LatestVersion string
+	// NativeWorkspaces lists the ids of this host's native workspaces that
+	// exist at registration (register ack). nil when the backend did not
+	// send the list (older backends) or sent one this CLI can't read: only a
+	// list that is really there may make the host wipe anything.
+	NativeWorkspaces []string
 
 	// Liveness timings; zero values fall back to the Default* constants.
 	// Exposed so tests can shrink them.
@@ -187,6 +193,35 @@ type registerAck struct {
 	// Newer backends: the latest clux release, for an "update available"
 	// notice.
 	LatestVersion string `json:"latest_version"`
+	// Newer backends: this host's native workspaces (ids, numbers or
+	// strings). Absent = unknown; [] = none.
+	NativeWorkspaces []any `json:"native_workspaces"`
+}
+
+// workspaceIDs reads the ack's native_workspaces: nil when absent or when
+// any entry is not a workspace id.
+func workspaceIDs(raw []any) []string {
+	if raw == nil {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, v := range raw {
+		switch id := v.(type) {
+		case float64:
+			if id < 0 || id != float64(int64(id)) {
+				return nil
+			}
+			out = append(out, strconv.FormatInt(int64(id), 10))
+		case string:
+			if id == "" {
+				return nil
+			}
+			out = append(out, id)
+		default:
+			return nil
+		}
+	}
+	return out
 }
 
 // Dial opens the tunnel connection and performs the register handshake.
@@ -288,6 +323,7 @@ func Dial(ctx context.Context, backendURL, token, cliVersion string, info sysinf
 
 	sess := newSession(conn, ack.HostID, ack.Name)
 	sess.LatestVersion = ack.LatestVersion
+	sess.NativeWorkspaces = workspaceIDs(ack.NativeWorkspaces)
 	return sess, nil
 }
 

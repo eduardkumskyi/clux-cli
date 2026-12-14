@@ -89,7 +89,7 @@ func TestRootSlotWipeLeavesNothingOfTheAgent(t *testing.T) {
 	}
 	mapPath := filepath.Join(t.TempDir(), "native-slots.json")
 	os.WriteFile(mapPath, []byte(fmt.Sprintf(`{"workspaces":{%q:%d}}`, id, s.N)), 0o600)
-	slots, err := LoadSlotMap(mapPath, len(cfg.Slots))
+	slots, err := LoadSlotMap(mapPath)
 	if err != nil {
 		t.Fatal(err)
 	}

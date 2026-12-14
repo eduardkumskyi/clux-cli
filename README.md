@@ -83,7 +83,7 @@ Run `clux help` for the full command list.
 | `clux host status` | none | Local summary (does not dial the backend): background service state and pid, a terminal instance if any, host name/id, backend, CLI version, last connection event from the log, native runtime slots and the workspaces they hold. |
 | `clux host logs` | `-f` (follow, across log rotation)<br>`-n N` (default 100) | Prints the end of `~/.clux/logs/host.log`. |
 | `clux engine status` / `start` / `stop` / `reset` | none | The Docker engine container workspaces run on. `status`: which engine and whether it runs (exit 1 if none runs). `start`: what `clux host start` does first (start the installed engine, or set one up). `stop`: stops the clux-managed engine's VM (workspace containers stop with it); other engines are left to you. `reset` (terminal, asks first): deletes the clux-managed engine's VM, with the volumes of every workspace in it; the next start creates a fresh one. |
-| `clux native install` | `--owner <user>` (default: the account that ran `sudo`)<br>`--slots N` (agent users = native workspaces that can exist at once; default: keep, 4 at first) | macOS, root. Sets up the native runtime for iOS/Xcode workspaces (see *Native macOS runtime*). Idempotent; re-run it with another `--slots` to grow/shrink the pool. From v0.7.0 on the daemons follow `clux update` by themselves (see *Updates*); an older install needs this once. |
+| `clux native install` | `--owner <user>` (default: the account that ran `sudo`)<br>`--slots N` (agent users to have now; default: keep the installed ones, 1 at first; the pool also grows and shrinks by itself) | macOS, root. Sets up the native runtime for iOS/Xcode workspaces (see *Native macOS runtime*). Idempotent. From v0.7.0 on the daemons follow `clux update` by themselves (see *Updates*); an older install needs this once. |
 | `clux native uninstall` | `--purge` (also delete workspace files) | macOS, root. Removes the daemons, pf anchor, config and runtime. Deleting the hidden account needs Full Disk Access; without it the exact commands to finish are printed. |
 | `clux native status` | none | Shows the native runtime's state: account, daemons, pf, Seatbelt self-check, running workspaces. |
 | `clux update` | `--check` (only say whether a newer release exists)<br>`--version vX.Y.Z` (install that release, also to go back) | Downloads the release archive for this OS/architecture from GitHub, checks the release's signed `checksums.txt` (see *Release signing*) and the archive against it, and swaps the binary in place (temp file in the same directory, then rename, so a failure leaves the old one). If that directory needs admin rights (`/usr/local/bin`) it uses `sudo` in a terminal, or says what to run. Restarts the background service if installed; a `clux host start` in a terminal is pointed out. With the native runtime installed, it then has the root daemon update the native runtime's own copy too, without sudo (see *Native macOS runtime > Updates*). Homebrew installs: `brew upgrade clux`. `clux host start` prints a one-line notice when the backend reports a newer release. |
@@ -253,8 +253,8 @@ pointing at `clux doctor`.
 
 What `install` sets up:
 
-- **A pool of hidden agent users ("slots")** `_clux1`..`_cluxN` (default 4,
-  `--slots N`, up to 32; uid/gid from 400-499, each with its own primary
+- **A pool of hidden agent users ("slots")** `_clux<n>` (1 at install,
+  up to 32; uid/gid from 400-499, each with its own primary
   group, not in `staff` or `admin`, no password, home
   `/private/var/clux/slots/<n>`, mode 700). Each native workspace is
   assigned a free slot on its first start and keeps it until it is deleted;
@@ -263,13 +263,45 @@ What `install` sets up:
   (`space.clux.native.supervisor.<n>`, outside your login session). So a
   workspace has no access to your home, Keychain, clipboard, apps or
   desktop, nor to another workspace's files, processes or environment.
-  Its files live in `/private/var/clux/slots/<n>/workspaces/<id>`. With all
-  slots held, a start fails with `all N native slots in use`; re-run
-  `sudo clux native install --slots M` to grow the pool (shrinking refuses
-  to remove a slot that still holds a workspace). Deleting a workspace
-  wipes its slot (files, simulators, DerivedData, caches) before the slot
-  is reused. Root never writes inside a slot's home: install only creates
-  the home itself, the slot's supervisor fills it.
+  Its files live in `/private/var/clux/slots/<n>/workspaces/<id>`.
+  The pool follows the workspaces: when a new native workspace finds no
+  free slot, the root daemon adds one (a new account, home, supervisor and
+  pf coverage, in that order; only your account may ask, up to 32), and
+  when a workspace is deleted root wipes its slot (files, simulators,
+  DerivedData, caches) and removes it again, keeping one slot so the first
+  workspace starts at once. macOS only lets a process with Full Disk Access
+  delete account records; an account the daemon can't delete stays hidden,
+  passwordless and blocked by pf, is reused by the next slot of that number,
+  and the next `sudo clux native install` (from a terminal with Full Disk
+  Access) deletes it. Deletes that happen while the computer is off are
+  caught up at the next `clux host start`: the backend sends the list of
+  this host's native workspaces at registration, and slots of workspaces
+  not on it are wiped and removed (only slots this host assigned; a slot of
+  another clux account on the same Mac is never touched). Each slot
+  assignment records the backend URL and host id it was made for:
+  after a login to another backend (or as another host), a workspace of
+  the same id never reaches the earlier workspace's files (assignments
+  from before this was recorded belong to the backend you were logged in
+  to). A workspace missing from the backend's list is only wiped when a
+  registration at least 10 minutes after the first miss still misses it
+  and it is not running, so one wrong list can't wipe live workspaces.
+  `native.json` stays format version 2 while the pool is numbered 1..N;
+  gaps or retired accounts make it version 3, which older daemons refuse
+  (fail closed): `clux update --version <older>` then stops at its check;
+  re-run `sudo clux native install` with the older clux to rewrite it.
+  `sudo clux native install` stops the pf daemon (the slot keeper) for its
+  duration and holds the native config lock, so it never reshapes the pool
+  while slots are claimed, added or removed; an interrupt (Ctrl-C) is
+  reported and the install finishes. It refuses to run on a `native.json`
+  it can't read (move it aside to set up from scratch: slot accounts whose
+  homes hold workspaces are then kept in the pool, never wiped).
+  An older clux's installer rewrites pf without slots it doesn't know
+  (numbers with gaps, retired accounts); every supervisor checks every few
+  seconds that pf still covers its uid and stops its running workspaces if
+  not, so nothing runs unconfined -- re-run the newer installer to bring
+  them back. Root never writes
+  inside a slot's home: it only creates the home itself, the slot's
+  supervisor fills it.
 - **A pf firewall anchor** (`com.apple/clux`, root LaunchDaemon
   `space.clux.native.pf`, which also enables pf at boot and keeps its pf
   reference token): every TCP and UDP packet a slot user sends is refused,

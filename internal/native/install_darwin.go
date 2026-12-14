@@ -4,17 +4,23 @@ package native
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
+	"os/signal"
 	"os/user"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // InstallOptions configures Install.
@@ -37,10 +43,97 @@ const OwnerSlotMapFile = ".clux/native-slots.json"
 // failing, so re-running it after an update is also how the daemons get
 // the new binary, and re-running it with another --slots grows or shrinks
 // the pool. An installation of the single-user layout is migrated.
-func Install(opts InstallOptions) error {
+//
+// Install never runs beside the pf daemon's slot keeper: it takes the
+// native config lock (which the daemon's own config writes take too) and
+// stops the pf daemon before reading the installed config, so no slot is
+// claimed, wiped, added or removed while install reshapes the pool; the
+// install starts the daemon again at the end (also after a failure, from
+// the plist that was there).
+func Install(opts InstallOptions) (err error) {
 	if os.Geteuid() != 0 {
 		return fmt.Errorf("`clux native install` must run as root: sudo clux native install")
 	}
+	if err := ensureDirIn(ConfigDir, 0o755, 0, 0); err != nil {
+		return fmt.Errorf("%s: %w", ConfigDir, err)
+	}
+	// An interrupt must not skip the cleanup below (the pf daemon would stay
+	// down until a reboot): install runs to its end, signals are reported.
+	stopSignals := holdSignals(opts.Out)
+	defer stopSignals()
+	unlock, err := lockNativeConfig(ConfigDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	pfPlist := filepath.Join(LaunchDaemonsDir, PFLabel+".plist")
+	if err := stopPFDaemon(); err != nil {
+		return err
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		if loaded, _ := launchdLoaded(PFLabel); !loaded {
+			if _, serr := os.Lstat(pfPlist); serr == nil {
+				_, _ = run("/bin/launchctl", "bootstrap", "system", pfPlist)
+			}
+		}
+	}()
+	return install(opts)
+}
+
+// holdSignals keeps SIGINT/SIGTERM/SIGHUP from killing the process until
+// the returned func is called (install and uninstall must finish their
+// steps, or the pf daemon stays down); each one received is reported.
+func holdSignals(out io.Writer) func() {
+	sigs := []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP}
+	ch := make(chan os.Signal, 4)
+	signal.Notify(ch, sigs...)
+	done := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case sig := <-ch:
+				// A second one gets the default handling back: a user waiting
+				// on a stuck step (another install's lock) can force the exit.
+				fmt.Fprintf(out, "[INFO] %v received: finishing first, so the native runtime is not left half set up (send it again to exit now)\n", sig)
+				signal.Reset(sigs...)
+				return
+			case <-done:
+				return
+			}
+		}
+	}()
+	return func() {
+		signal.Stop(ch)
+		close(done)
+	}
+}
+
+// stopPFDaemon boots the pf daemon (and with it the slot keeper) out and
+// waits until it is really gone -- launchd unloaded it and its keeper socket
+// answers no more -- so a dying daemon can't write a config after install
+// read it.
+func stopPFDaemon() error {
+	_, _ = run("/bin/launchctl", "bootout", "system/"+PFLabel)
+	if err := waitFor(30*time.Second, func() bool {
+		if loaded, _ := launchdLoaded(PFLabel); loaded {
+			return false
+		}
+		c, err := net.DialTimeout("unix", KeeperSocket, time.Second)
+		if err == nil {
+			c.Close()
+			return false
+		}
+		return true
+	}); err != nil {
+		return fmt.Errorf("the pf daemon (%s) did not stop within 30 s; try again", PFLabel)
+	}
+	return nil
+}
+
+func install(opts InstallOptions) error {
 	out := opts.Out
 	step := func(format string, args ...any) { fmt.Fprintf(out, "[ OK ] "+format+"\n", args...) }
 	warn := func(format string, args ...any) { fmt.Fprintf(out, "[WARN] "+format+"\n", args...) }
@@ -58,29 +151,32 @@ func Install(opts InstallOptions) error {
 		warn("/usr/bin/sandbox-exec is missing: workspaces will run without the Seatbelt layer")
 	}
 
-	prev := readPrevConfig(ConfigPath)
-	nSlots := opts.Slots
-	if nSlots == 0 {
-		nSlots = DefaultSlots
-		if prev.Version == configVersion && len(prev.Slots) > 0 {
-			nSlots = len(prev.Slots)
-		}
+	prev, err := readPrevConfig(ConfigPath)
+	if err != nil {
+		return err
 	}
-	if nSlots < 1 || nSlots > MaxSlots {
+	if opts.Slots < 0 || opts.Slots > MaxSlots {
 		return fmt.Errorf("--slots must be 1-%d", MaxSlots)
 	}
-
-	// --- shrinking: never take a slot away from a workspace ---------------------
-	var removed []Slot
-	if prev.Version == configVersion && len(prev.Slots) > nSlots {
-		removed = prev.Slots[nSlots:]
-		for _, s := range removed {
-			if ids := slotWorkspaces(s); len(ids) > 0 {
-				return fmt.Errorf("slot %d (%s) still holds workspace(s) %s: delete them first, or keep --slots %d or more",
-					s.N, s.User, strings.Join(ids, ", "), s.N)
-			}
-		}
+	keep, removed, err := planSlots(prev, opts.Slots, slotWorkspaces)
+	if err != nil {
+		return err
 	}
+	// Slot accounts no config names (a lost or replaced native.json, a slot
+	// added while an older install ran): any that root records as held, or
+	// whose home holds workspaces, joins the pool as it is -- never wiped.
+	if adopt := orphansToAdopt(keep, removed, prev.Retired); len(adopt) > 0 {
+		for _, n := range adopt {
+			warn("slot %d (%s) is in no config but holds workspace files (or root records a holder); keeping it in the pool", n, SlotUser(n))
+		}
+		keep = append(keep, adopt...)
+		sort.Ints(keep)
+	}
+	// Nothing is touched if any slot to remove is held (root's record).
+	if err := checkShrinkable(removed, ReadSlotState); err != nil {
+		return err
+	}
+	nSlots := len(keep)
 
 	// --- the single-user layout (config version 1) --------------------------------
 	legacyUID := migrateLegacy(out)
@@ -105,7 +201,7 @@ func Install(opts InstallOptions) error {
 		return fmt.Errorf("%s and %s share gid %d; delete one of the groups and re-run", SlotsGroup, CtlGroup, slotsGID)
 	}
 	slots := make([]Slot, 0, nSlots)
-	for n := 1; n <= nSlots; n++ {
+	for _, n := range keep {
 		s, err := ensureSlotUser(n, uids, gids)
 		if err != nil {
 			return err
@@ -119,12 +215,46 @@ func Install(opts InstallOptions) error {
 		return err
 	}
 	_, _ = run("/usr/bin/dscacheutil", "-flushcache")
-	step("%d slot user(s) %s..%s (own groups, not in staff/admin), group %s (gid %d)",
-		nSlots, slots[0].User, slots[len(slots)-1].User, SlotsGroup, slotsGID)
+	step("%d slot user(s) %s (own groups, not in staff/admin; more are added on demand, up to %d), group %s (gid %d)",
+		nSlots, strings.Join(slotUserNames(slots), ", "), MaxSlots, SlotsGroup, slotsGID)
 	step("control group %s (gid %d) = {%s}", CtlGroup, ctlGID, owner.Username)
 
+	// Removed slots go the way the slot keeper removes them: wiped by root
+	// first (unless root already did), then taken off the machine; an
+	// account macOS keeps stays retired (pf keeps blocking its uid).
+	shrunk, err := shrinkSlots(removed, shrinkDeps{
+		state: ReadSlotState,
+		wipe:  func(s Slot) error { return wipeForRemoval(s, func(f string, a ...any) { warn(f, a...) }) },
+		destroy: func(s Slot) (bool, error) {
+			return destroySlotSystem(s, func(f string, a ...any) { warn(f, a...) })
+		},
+	})
+	if err != nil {
+		return err
+	}
 	for _, s := range removed {
-		removeSlot(out, s)
+		if p, err := inTrustedDir(filepath.Join(StateDir, strconv.Itoa(s.N)+".json")); err == nil {
+			_ = os.Remove(p)
+		}
+		fmt.Fprintf(out, "[ OK ] removed slot %d (%s)\n", s.N, s.User)
+	}
+	// Accounts the daemon could not delete when it shrank the pool: an
+	// install usually runs from a terminal that may delete them (Full Disk
+	// Access); whatever is left stays retired (blocked by pf).
+	var retired []Slot
+	for _, s := range prev.Retired {
+		if containsInt(keep, s.N) {
+			continue // in the pool again (ensureSlotUser reused it)
+		}
+		if retireAccount(s) {
+			fmt.Fprintf(out, "[ OK ] deleted the account of removed slot %d (%s)\n", s.N, s.User)
+			continue
+		}
+		retired = append(retired, s)
+	}
+	for _, s := range shrunk {
+		warn("could not delete the account of removed slot %d (%s): it stays hidden, passwordless and blocked by pf; re-run this from a terminal with Full Disk Access to delete it", s.N, s.User)
+		retired = append(retired, s)
 	}
 
 	// --- directories ------------------------------------------------------------------
@@ -202,12 +332,19 @@ func Install(opts InstallOptions) error {
 			return err
 		}
 	}
+	// Accounts or daemons of slot numbers the new config won't name (a
+	// slot added while an older install ran, an interrupted removal) are
+	// stopped and deleted now; accounts macOS keeps stay retired, so no
+	// uid of the slot range is left outside pf.
+	retired = append(retired, sweepOrphanSlots(slots, retired, func(f string, a ...any) { warn(f, a...) })...)
+
 	cfg := Config{
 		Version: configVersion, OwnerUID: ownerUID, OwnerUser: owner.Username, OwnerHome: owner.HomeDir,
-		Slots: slots, SlotsGID: slotsGID, CtlGID: ctlGID,
+		Slots: slots, Retired: retired, SlotsGID: slotsGID, CtlGID: ctlGID,
 		ProxyPort: port, BinaryPath: bin, CLIVersion: opts.CLIVersion,
 		InstalledAt: time.Now().UTC().Format(time.RFC3339),
 	}
+	cfg.Version = cfg.FormatVersion()
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -229,6 +366,13 @@ func Install(opts InstallOptions) error {
 	daemons := []struct{ label, plist string }{{PFLabel, PFDaemonPlist(bin)}}
 	for _, s := range slots {
 		daemons = append(daemons, struct{ label, plist string }{SupervisorLabel(s.N), SupervisorPlist(bin, s.N)})
+	}
+	// Every slot's plist is on disk before the pf daemon starts: at start it
+	// marks a slot without one as an interrupted add (healGhosts).
+	for _, d := range daemons[1:] {
+		if err := writeFileSafe(filepath.Join(LaunchDaemonsDir, d.label+".plist"), []byte(d.plist), 0o644, 0, 0); err != nil {
+			return err
+		}
 	}
 	for _, d := range daemons {
 		if err := bootstrapDaemon(d.label, d.plist); err != nil {
@@ -501,6 +645,18 @@ func ensureRuntimeRoot(ownerUID, ownerGID, slotsGID int, step func(string, ...an
 	return runAs(ownerUID, ownerGID, nil, "/bin/mkdir", "-p", "-m", "0700", RuntimeRoot+"/cache")
 }
 
+// retireAccount tries to delete a removed slot's leftover account records;
+// true when none is left.
+func retireAccount(s Slot) bool {
+	ok := true
+	for _, rec := range []string{"/Users/" + s.User, "/Groups/" + s.User} {
+		if err := dsDelete(rec); err != nil {
+			ok = false
+		}
+	}
+	return ok
+}
+
 // slotWorkspaces lists the workspace dirs in slot s's home, read with the
 // slot user's own privileges.
 func slotWorkspaces(s Slot) []string {
@@ -511,34 +667,149 @@ func slotWorkspaces(s Slot) []string {
 	return strings.Fields(b.String())
 }
 
-// removeSlot takes a slot out of the pool (shrinking): daemon, processes,
-// files, socket dir and, when macOS allows, the account.
-func removeSlot(out io.Writer, s Slot) {
-	stopSlot(s.N, s.UID)
-	if p, err := inTrustedDir(filepath.Join(LaunchDaemonsDir, SupervisorLabel(s.N)+".plist")); err == nil {
-		_ = os.Remove(p)
-	}
-	for _, p := range []string{SlotHome(s.N), SlotSocketDir(s.N)} {
-		if err := removeQuarantined(p); err != nil {
-			fmt.Fprintf(out, "[WARN] removing %s: %v\n", p, err)
+// orphanAccounts lists slot accounts (number -> uid) and supervisor
+// LaunchDaemons (numbers) on this machine.
+func orphanInventory() (plists []int, accounts map[int]int) {
+	if entries, err := os.ReadDir(LaunchDaemonsDir); err == nil {
+		for _, e := range entries {
+			if n, ok := supervisorPlistNumber(e.Name()); ok {
+				plists = append(plists, n)
+			}
 		}
 	}
-	if p, err := inTrustedDir(SupervisorLog(s.N)); err == nil {
-		_ = os.Remove(p)
-	}
-	for _, rec := range []string{"/Users/" + s.User, "/Groups/" + s.User} {
-		if err := dsDelete(rec); err != nil {
-			fmt.Fprintf(out, "[WARN] could not delete %s (%v); it is hidden and nothing runs as it\n", rec, err)
+	accounts = map[int]int{}
+	for n := 1; n <= MaxSlots; n++ {
+		if uid, ok := dsID("/Users/"+SlotUser(n), "UniqueID"); ok {
+			accounts[n] = uid
 		}
 	}
-	fmt.Fprintf(out, "[ OK ] removed slot %d (%s)\n", s.N, s.User)
+	return plists, accounts
+}
+
+// orphansToAdopt: slot accounts that keep, removed and retired don't name
+// and that must stay (classifyOrphans).
+func orphansToAdopt(keep []int, removed, retired []Slot) []int {
+	named := append([]Slot(nil), removed...)
+	for _, n := range keep {
+		named = append(named, Slot{N: n})
+	}
+	plists, accounts := orphanInventory()
+	adopt, _ := classifyOrphans(orphanSlots(named, retired, plists, accounts), ReadSlotState, func(n int) (bool, error) {
+		if _, ok := accounts[n]; !ok {
+			return false, nil // a LaunchDaemon without an account: no files of its own
+		}
+		return homeHasWorkspaces(n)
+	})
+	var out []int
+	for _, n := range adopt {
+		if _, ok := accounts[n]; ok {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// homeHasWorkspaces reports whether slot n's home has workspace
+// directories, read as root without following links. A missing home or
+// workspaces dir is "no"; anything else unreadable is an error.
+func homeHasWorkspaces(n int) (bool, error) {
+	home, err := unix.Open(SlotHome(n), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err == unix.ENOENT {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("%s: %w", SlotHome(n), err)
+	}
+	defer unix.Close(home)
+	fd, err := unix.Openat(home, "workspaces", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err == unix.ENOENT {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("%s/workspaces: %w", SlotHome(n), err)
+	}
+	f := os.NewFile(uintptr(fd), "workspaces")
+	defer f.Close()
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		return false, err
+	}
+	return len(names) > 0, nil
+}
+
+// sweepOrphanSlots stops and removes every slot account or supervisor
+// LaunchDaemon of the slot range that slots and retired don't name, and
+// returns those whose account it keeps (to be retired). Only an account
+// root records as held by nobody and whose home holds no workspace is
+// removed, after its processes are gone and the setuid/setgid sweep ran
+// for its ids; any other is kept (retired, pf-covered), never wiped.
+func sweepOrphanSlots(slots, retired []Slot, logf func(string, ...any)) []Slot {
+	plists, accounts := orphanInventory()
+	var kept []Slot
+	for _, n := range orphanSlots(slots, retired, plists, accounts) {
+		_, _ = run("/bin/launchctl", "bootout", "system/"+SupervisorLabel(n))
+		if p, err := inTrustedDir(filepath.Join(LaunchDaemonsDir, SupervisorLabel(n)+".plist")); err == nil {
+			_ = os.Remove(p)
+		}
+		uid, ok := accounts[n]
+		if !ok {
+			logf("removed the LaunchDaemon of slot %d, which no config names", n)
+			continue
+		}
+		gid, _ := dsID("/Groups/"+SlotUser(n), "PrimaryGroupID")
+		s := Slot{N: n, User: SlotUser(n), UID: uid, GID: gid}
+		if !inIDRange(uid) || !inIDRange(gid) {
+			logf("account %s has uid %d / gid %d outside the slot range; left alone", s.User, uid, gid)
+			continue
+		}
+		if _, drop := classifyOrphans([]int{n}, ReadSlotState, func(int) (bool, error) { return homeHasWorkspaces(n) }); len(drop) == 0 {
+			logf("slot %d (%s), which no config names, holds workspace files or a holder; kept as retired, not wiped", n, s.User)
+			kept = append(kept, s)
+			continue
+		}
+		purgeScheduled(s, logf)
+		if err := killUIDCompletely(s.UID, s.GID); err != nil {
+			logf("slot %d (%s): %v; kept as retired", n, s.User, err)
+			kept = append(kept, s)
+			continue
+		}
+		// No setuid/setgid file of its ids may outlive the account (a later
+		// account could get the uid).
+		sweepSlotSetugid(&Config{Slots: []Slot{s}}, logf)
+		gone, err := destroySlotSystem(s, logf)
+		if err != nil || gone {
+			logf("slot %d (%s), which no config names, is kept as retired (%v)", n, s.User, err)
+			kept = append(kept, s)
+			continue
+		}
+		logf("removed slot %d (%s), which no config named", n, s.User)
+	}
+	return kept
+}
+
+// wipeForRemoval has root wipe slot s now (in this process, against the
+// installed config), like the slot keeper does before a slot is reused.
+func wipeForRemoval(s Slot, logf func(string, ...any)) error {
+	cfg, err := LoadConfig()
+	if err != nil {
+		return err
+	}
+	k, err := newKeeper(cfg, logf)
+	if err != nil {
+		return err
+	}
+	r := k.dispatch(context.Background(), KeeperRequest{Op: KeeperOpWipe, Slot: s.N})
+	if !r.OK {
+		return errors.New(r.Error)
+	}
+	return nil
 }
 
 // stopSlot stops slot n's supervisor, removes what its user scheduled
 // (crontab, at jobs) and kills every process of the user, launchd user/gui
 // domains included, until none comes back.
-func stopSlot(n, uid int) {
-	purgeUID(Slot{N: n, User: SlotUser(n), UID: uid}, func(string, ...any) {})
+func stopSlot(n, uid, gid int) error {
+	return purgeUID(Slot{N: n, User: SlotUser(n), UID: uid, GID: gid}, func(string, ...any) {})
 }
 
 // bootstrapDaemon (re)writes a LaunchDaemon plist and (re)loads it.
@@ -686,11 +957,27 @@ func Uninstall(opts UninstallOptions) error {
 	out := opts.Out
 	step := func(format string, args ...any) { fmt.Fprintf(out, "[ OK ] "+format+"\n", args...) }
 	warn := func(format string, args ...any) { fmt.Fprintf(out, "[WARN] "+format+"\n", args...) }
+	stopSignals := holdSignals(out)
+	defer stopSignals()
+	// Like install: one writer at a time, and the slot keeper stopped first
+	// so no slot is added while the slots are being stopped (pf stays
+	// fail-closed: the daemon loads the blocking base rules as it stops).
+	if _, err := os.Lstat(ConfigDir); err == nil {
+		unlock, err := lockNativeConfig(ConfigDir)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+	if err := stopPFDaemon(); err != nil {
+		warn("%v; continuing (it is booted out)", err)
+	}
 	cfg, _ := LoadConfig()
 
 	// Every supervisor (slots and the legacy one) and every agent process.
 	_, _ = run("/bin/launchctl", "bootout", "system/"+SupervisorLabelPrefix)
-	var accounts []string
+	var accounts, stuck []string
+	var swept []Slot // every slot and retired account: setuid/setgid sweep before deletion
 	for n := 1; n <= MaxSlots; n++ {
 		uid, ok := dsID("/Users/"+SlotUser(n), "UniqueID")
 		if !ok && cfg != nil {
@@ -702,8 +989,14 @@ func Uninstall(opts UninstallOptions) error {
 		if !ok && plistErr != nil {
 			continue
 		}
-		stopSlot(n, uid)
+		gid, _ := dsID("/Groups/"+SlotUser(n), "PrimaryGroupID")
+		if err := stopSlot(n, uid, gid); err != nil {
+			stuck = append(stuck, fmt.Sprintf("%s: %v", SlotUser(n), err))
+		}
 		accounts = append(accounts, SlotUser(n))
+		if inIDRange(uid) {
+			swept = append(swept, Slot{N: n, User: SlotUser(n), UID: uid, GID: gid})
+		}
 	}
 	if uid, ok := dsID("/Users/"+LegacyAgentUser, "UniqueID"); ok && inIDRange(uid) {
 		killUser(uid)
@@ -713,8 +1006,14 @@ func Uninstall(opts UninstallOptions) error {
 	}
 	step("stopped the supervisors and every agent process")
 
-	_, _ = run("/bin/launchctl", "bootout", "system/"+PFLabel)
-	time.Sleep(500 * time.Millisecond)
+	if len(stuck) > 0 {
+		// pf keeps confining the slot uids (the anchor and our pf reference
+		// stay) while any of their processes is still alive.
+		for _, s := range stuck {
+			warn("could not stop every process of %s", s)
+		}
+		return fmt.Errorf("some agent processes would not stop; the pf rules stay in place. Re-run `sudo clux native uninstall` (a reboot ends them for good)")
+	}
 	_, _ = run("/sbin/pfctl", "-a", PFAnchor, "-F", "all")
 	if tok, err := readPFToken(); err == nil {
 		_, _ = run("/sbin/pfctl", "-X", tok)
@@ -781,6 +1080,11 @@ func Uninstall(opts UninstallOptions) error {
 		fmt.Fprintf(out, "[INFO] workspace files kept root-only in %s (delete with `sudo rm -rf %s`, or uninstall with --purge)\n", SlotsDir, AgentRoot)
 	}
 
+	// No setuid/setgid file of a slot (or retired) account may outlive it:
+	// a uid freed here can go to another account later.
+	if len(swept) > 0 {
+		sweepSlotSetugid(&Config{Slots: swept}, func(f string, a ...any) { warn(f, a...) })
+	}
 	var manual []string
 	records := []string{}
 	for _, a := range accounts {

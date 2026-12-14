@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 )
 
@@ -30,7 +31,32 @@ const (
 	KeeperOpState = "state"
 	KeeperOpClaim = "claim"
 	KeeperOpWipe  = "wipe"
+	// KeeperOpAddSlot grows the pool by one slot (a new agent user, its
+	// home, supervisor and pf coverage) and returns it; the owner asks for
+	// one when no slot is free for a new workspace.
+	KeeperOpAddSlot = "add_slot"
+	// KeeperOpRemoveSlot takes slot Slot out of the pool. Only a slot root
+	// has wiped and nobody holds may go (or one whose removal failed half-way
+	// and is retried), and never the last MinSlots.
+	KeeperOpRemoveSlot = "remove_slot"
+	// KeeperOpPool reports the pool's size and cap; a daemon that answers it
+	// can grow and shrink the pool.
+	KeeperOpPool = "pool"
 )
+
+// ErrNoSuchSlot: the slot is not in the pool (root removed it).
+var ErrNoSuchSlot = errors.New("no such native slot")
+
+// PoolInfo is KeeperOpPool's answer.
+type PoolInfo struct {
+	Slots int `json:"slots"`
+	Max   int `json:"max"`
+}
+
+// ErrKeeperOpUnsupported: the installed daemon predates the op (it answers
+// "unknown op"); `clux update` (or `sudo clux native install`) brings it up
+// to date.
+var ErrKeeperOpUnsupported = errors.New("the native daemon is too old for this; run `clux update` (or `sudo clux native install`)")
 
 // SlotState is the keeper's record of one slot.
 type SlotState struct {
@@ -43,13 +69,24 @@ type SlotState struct {
 	// Clean: root wiped the slot and nobody claimed it since.
 	Clean bool `json:"clean"`
 	// Busy: a wipe is running.
-	Busy      bool   `json:"busy,omitempty"`
+	Busy bool `json:"busy,omitempty"`
+	// Removing: root started taking the slot out of the pool and did not
+	// finish (it is dirty; only a retried removal may touch it).
+	Removing  bool   `json:"removing,omitempty"`
 	Updated   string `json:"updated,omitempty"`
 	LastError string `json:"last_error,omitempty"`
 }
 
 // Free reports whether the slot may go to a new workspace as it is.
-func (s SlotState) Free() bool { return s.Known && s.Clean && s.ClaimedBy == "" && !s.Busy }
+func (s SlotState) Free() bool {
+	return s.Known && s.Clean && s.ClaimedBy == "" && !s.Busy && !s.Removing
+}
+
+// Removable reports whether root may take the slot out of the pool: free,
+// or a removal that failed half-way (nobody can hold such a slot).
+func (s SlotState) Removable() bool {
+	return s.Free() || s.Removing && s.ClaimedBy == "" && !s.Busy
+}
 
 // KeeperRequest is one keeper call.
 type KeeperRequest struct {
@@ -71,6 +108,12 @@ type KeeperResponse struct {
 	Update     *UpdateResult `json:"update,omitempty"`
 	// Version: KeeperOpVersion's answer.
 	Version string `json:"version,omitempty"`
+	// NewSlot: KeeperOpAddSlot's answer.
+	NewSlot *Slot `json:"new_slot,omitempty"`
+	// Retired: KeeperOpRemoveSlot kept the account (it could not be deleted).
+	Retired bool `json:"retired,omitempty"`
+	// Pool: KeeperOpPool's answer.
+	Pool *PoolInfo `json:"pool,omitempty"`
 }
 
 // claimSlot is the claim rule: a workspace may take a slot that is free,
@@ -102,6 +145,8 @@ func wipeAllowed(st SlotState, id string) error {
 	switch {
 	case st.Busy:
 		return fmt.Errorf("slot %d is already being wiped", st.Slot)
+	case st.Removing:
+		return fmt.Errorf("slot %d is being removed from the pool", st.Slot)
 	case st.ClaimedBy != "" && st.ClaimedBy != id:
 		return fmt.Errorf("slot %d is held by workspace %s, not %q", st.Slot, st.ClaimedBy, id)
 	}
@@ -128,9 +173,10 @@ type KeeperClient struct {
 	SkipRootCheck bool
 }
 
-// State returns slot n's record.
+// State returns slot n's record (ErrNoSuchSlot: not in the pool).
 func (k *KeeperClient) State(ctx context.Context, n int) (SlotState, error) {
 	r, err := k.call(ctx, KeeperRequest{Op: KeeperOpState, Slot: n})
+	err = noSuchSlot(err, n)
 	if err != nil || r.State == nil {
 		if err == nil {
 			err = errors.New("slot keeper: no state in reply")
@@ -140,10 +186,31 @@ func (k *KeeperClient) State(ctx context.Context, n int) (SlotState, error) {
 	return *r.State, nil
 }
 
-// Claim records workspace id as slot n's holder.
+// Claim records workspace id as slot n's holder (ErrNoSuchSlot: not in
+// the pool).
 func (k *KeeperClient) Claim(ctx context.Context, n int, id string) error {
 	_, err := k.call(ctx, KeeperRequest{Op: KeeperOpClaim, Slot: n, WorkspaceID: id})
+	return noSuchSlot(err, n)
+}
+
+// noSuchSlot maps the keeper's "no slot n" to ErrNoSuchSlot.
+func noSuchSlot(err error, n int) error {
+	if err != nil && n > 0 && err.Error() == fmt.Sprintf("no slot %d", n) {
+		return fmt.Errorf("%w: slot %d", ErrNoSuchSlot, n)
+	}
 	return err
+}
+
+// Pool asks whether the daemon manages an elastic pool, and its size.
+func (k *KeeperClient) Pool(ctx context.Context) (PoolInfo, error) {
+	r, err := k.call(ctx, KeeperRequest{Op: KeeperOpPool})
+	if err != nil {
+		return PoolInfo{}, unsupported(err)
+	}
+	if r.Pool == nil {
+		return PoolInfo{}, errors.New("slot keeper: no pool in reply")
+	}
+	return *r.Pool, nil
 }
 
 // Wipe has root clear slot n (held by id, or by nobody if id is "") and
@@ -151,6 +218,33 @@ func (k *KeeperClient) Claim(ctx context.Context, n int, id string) error {
 func (k *KeeperClient) Wipe(ctx context.Context, n int, id string) (int64, error) {
 	r, err := k.call(ctx, KeeperRequest{Op: KeeperOpWipe, Slot: n, WorkspaceID: id})
 	return r.FreedBytes, err
+}
+
+// AddSlot has root add a slot to the pool and returns it.
+func (k *KeeperClient) AddSlot(ctx context.Context) (Slot, error) {
+	r, err := k.call(ctx, KeeperRequest{Op: KeeperOpAddSlot})
+	if err != nil {
+		return Slot{}, unsupported(err)
+	}
+	if r.NewSlot == nil {
+		return Slot{}, errors.New("slot keeper: no slot in reply")
+	}
+	return *r.NewSlot, nil
+}
+
+// RemoveSlot has root take slot n (wiped, held by nobody) out of the pool.
+func (k *KeeperClient) RemoveSlot(ctx context.Context, n int) error {
+	_, err := k.call(ctx, KeeperRequest{Op: KeeperOpRemoveSlot, Slot: n})
+	return unsupported(err)
+}
+
+// unsupported maps an older daemon's "unknown op" (or its "no slot 0" for
+// a machine-wide op it doesn't know) to ErrKeeperOpUnsupported.
+func unsupported(err error) error {
+	if err != nil && (strings.HasPrefix(err.Error(), "unknown op") || err.Error() == "no slot 0") {
+		return fmt.Errorf("%w (%v)", ErrKeeperOpUnsupported, err)
+	}
+	return err
 }
 
 func (k *KeeperClient) call(ctx context.Context, req KeeperRequest) (KeeperResponse, error) {

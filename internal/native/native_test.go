@@ -426,7 +426,7 @@ func TestConfigValidate(t *testing.T) {
 	if _, err := loadConfig(legacy); err == nil || !strings.Contains(err.Error(), "re-run `sudo clux native install`") {
 		t.Fatalf("legacy config: %v", err)
 	}
-	if p := readPrevConfig(legacy); p.Version != 1 || p.ProxyPort != 47821 {
+	if p, err := readPrevConfig(legacy); err != nil || p.Version != 1 || p.ProxyPort != 47821 {
 		t.Fatalf("legacy proxy port not kept: %+v", p)
 	}
 	if _, err := loadConfig(filepath.Join(t.TempDir(), "missing.json")); !os.IsNotExist(err) {

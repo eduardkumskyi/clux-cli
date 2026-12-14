@@ -48,7 +48,9 @@ type slotIDs struct {
 
 func poolIDs(cfg *Config) *slotIDs {
 	ids := &slotIDs{uids: map[uint32]bool{}, gids: map[uint32]bool{}}
-	for _, s := range cfg.Slots {
+	// Retired accounts too: they still exist, so a setuid file of theirs
+	// would still hand their uid out.
+	for _, s := range append(append([]Slot(nil), cfg.Slots...), cfg.Retired...) {
 		if inIDRange(s.UID) {
 			ids.uids[uint32(s.UID)] = true
 		}

@@ -124,3 +124,36 @@ func TestPFDStatusNotLoadedWhileRepairFails(t *testing.T) {
 		t.Fatal("inactive pf reported active")
 	}
 }
+
+// Finding: a pool change whose pf load failed still published the new uid
+// set as loaded (verify had reloaded the old rules), so the new slot's
+// supervisor saw its uid "covered" while pf did not hold a rule for it.
+// Now the new set is published only once pf holds it, and the pool change
+// fails (the keeper rolls back).
+func TestPFDReconfigureFailsUnlessTheNewRulesLoad(t *testing.T) {
+	f := &fakePF{mainAnchor: true}
+	d, published := newTestPFD(f)
+	d.verifyMain()
+	d.load(PFRules(d.uids, 0, 47821, nil), true)
+	f.failLoad = true
+	if err := d.reconfigure([]int{431, 432, 433}, nil); err == nil {
+		t.Fatal("reconfigure reported success while pf refused the rules")
+	}
+	f.failLoad = false
+	d.verify()
+	d.writeStatus()
+	st := (*published)[len(*published)-1]
+	if st.Covers(433) {
+		t.Fatalf("status covers uid 433, which pf never loaded: %+v", st)
+	}
+	if !st.Covers(431) || len(d.uids) != 2 {
+		t.Fatalf("old set lost: uids %v status %+v", d.uids, st)
+	}
+	if err := d.reconfigure([]int{431, 432, 433}, nil); err != nil {
+		t.Fatal(err)
+	}
+	d.writeStatus()
+	if st := (*published)[len(*published)-1]; !st.Covers(433) || !strings.Contains(f.anchor, "433") {
+		t.Fatalf("new set not loaded: %+v", st)
+	}
+}

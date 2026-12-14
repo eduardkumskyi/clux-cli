@@ -263,7 +263,11 @@ func runHostStart(args []string) error {
 		h.proxy = nh.proxy
 		h.opts.Runtimes = map[string]hostsession.Runtime{hostsession.RuntimeNativeMacOS: nh.runtime}
 		h.opts.Egress = nh.proxy
-		h.caps.FreeSlots = nh.runtime.Slots.Free
+		// Capacity, not idle slots: root adds a slot whenever a new
+		// workspace needs one, up to native.MaxSlots (an older daemon that
+		// can't: the installed slots nobody holds).
+		h.caps.FreeSlots = nh.runtime.FreeCapacity
+		h.native = nh
 	}
 	go h.dispatch(ctx, netwatch.Watch(ctx, netwatch.Options{}))
 	// A re-login inside relogin.do updates creds: the next dial and every
@@ -332,9 +336,10 @@ type hostLoop struct {
 	execResults *hostsession.Results
 	// opts are the workspace runtimes + egress proxy every session's
 	// handler dispatches to; caps describes them in register/heartbeat.
-	opts  hostsession.Options
-	caps  *native.Capabilities
-	proxy *egress.Proxy // nil without native mode
+	opts   hostsession.Options
+	caps   *native.Capabilities
+	proxy  *egress.Proxy // nil without native mode
+	native *nativeHost   // nil without native mode
 
 	// Network/sleep events are consumed by ONE goroutine (dispatch). It
 	// routes them to the live session (cur) if there is one, else raises
@@ -518,9 +523,18 @@ func (h *hostLoop) session(ctx context.Context) (lived time.Duration, immediate 
 
 	caps := h.caps.Collect(ctx)
 	backend, token := h.creds.Get()
+	// Before the register frame: an assignment made after it (a workspace
+	// started right after registering) must not look deleted.
+	var nativeBefore map[string]hostsession.SlotEntry
+	if h.native != nil {
+		nativeBefore = h.native.runtime.Slots.Snapshot()
+	}
 	sess, err := tunnel.Dial(ctx, backend, token, version, info, caps)
 	if err != nil {
 		return 0, false, err
+	}
+	if h.native != nil {
+		h.native.registered(ctx, backend, sess.HostID, sess.NativeWorkspaces, nativeBefore)
 	}
 	sentCaps := capsKey(caps)
 	registeredAt := time.Now()

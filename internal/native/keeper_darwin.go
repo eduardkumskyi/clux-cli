@@ -34,8 +34,22 @@ const (
 
 // keeper is the root slot keeper (runs inside the pf daemon).
 type keeper struct {
-	cfg  *Config
 	logf func(string, ...any)
+
+	// cfgMu guards cfg, slots and wiping: the pool grows and shrinks while
+	// the keeper serves (keeperpool_darwin.go). The slot locks themselves
+	// are taken without it.
+	cfgMu sync.RWMutex
+	cfg   *Config
+	// pool serializes growing and shrinking.
+	pool sync.Mutex
+	// poolOps does the root work of adding and removing slots (test seam).
+	poolOps poolOps
+	// reconfigure hands a new slot set to the pf daemon and returns once
+	// pf covers it (set by RunPFD).
+	reconfigure func(*Config) error
+	// hasDaemon: slot n's LaunchDaemon plist exists (test seam).
+	hasDaemon func(n int) bool
 
 	// Test seams.
 	stateDir           string
@@ -58,11 +72,43 @@ func newKeeper(cfg *Config, logf func(string, ...any)) (*keeper, error) {
 	k.wipe = k.wipeSlot
 	k.resident = slotResident
 	k.prepare = prepareSlot
+	k.poolOps = &systemPoolOps{k: k}
+	k.hasDaemon = supervisorPlistExists
 	for _, s := range cfg.Slots {
 		k.slots[s.N] = &sync.Mutex{}
 		k.wiping[s.N] = &atomic.Bool{}
 	}
 	return k, nil
+}
+
+// config is the current configuration (replaced, never mutated).
+func (k *keeper) config() *Config {
+	k.cfgMu.RLock()
+	defer k.cfgMu.RUnlock()
+	return k.cfg
+}
+
+// sameSlot checks, with mu locked, that slot s is still the pool's slot of
+// its number: it may have been removed and added again (another account,
+// another uid, another lock) between the lookup and the lock.
+func (k *keeper) sameSlot(s Slot, mu *sync.Mutex) error {
+	cur, curMu, _, ok := k.slot(s.N)
+	if !ok || curMu != mu || cur != s {
+		return fmt.Errorf("slot %d changed meanwhile (removed or replaced); try again", s.N)
+	}
+	return nil
+}
+
+// slot returns slot n with its lock and wipe flag.
+func (k *keeper) slot(n int) (Slot, *sync.Mutex, *atomic.Bool, bool) {
+	k.cfgMu.RLock()
+	defer k.cfgMu.RUnlock()
+	s, ok := k.cfg.Slot(n)
+	mu, busy := k.slots[n], k.wiping[n]
+	if !ok || mu == nil || busy == nil {
+		return Slot{}, nil, nil, false
+	}
+	return s, mu, busy, true
 }
 
 func listenKeeper(cfg *Config) (net.Listener, error) {
@@ -96,8 +142,9 @@ func (k *keeper) handle(ctx context.Context, c *net.UnixConn) {
 		_, _ = c.Write(append(b, '\n'))
 	}
 	uid, err := PeerUID(c)
-	if err != nil || (uid != k.cfg.OwnerUID && uid != 0) {
-		k.logf("slot keeper: rejected connection from uid %d (owner is %d) %v", uid, k.cfg.OwnerUID, err)
+	owner := k.config().OwnerUID
+	if err != nil || (uid != owner && uid != 0) {
+		k.logf("slot keeper: rejected connection from uid %d (owner is %d) %v", uid, owner, err)
 		reply(KeeperResponse{Error: "permission denied: only the machine owner configured at install may use the slot keeper"})
 		return
 	}
@@ -128,10 +175,15 @@ func (k *keeper) dispatch(ctx context.Context, req KeeperRequest) KeeperResponse
 			return KeeperResponse{OK: true, Version: k.updater.version}
 		}
 		return k.updater.update(ctx, req)
+	case KeeperOpAddSlot:
+		return k.addSlot(ctx)
+	case KeeperOpRemoveSlot:
+		return k.removeSlot(ctx, req.Slot)
+	case KeeperOpPool:
+		return k.poolInfo()
 	}
-	s, ok := k.cfg.Slot(req.Slot)
-	mu := k.slots[req.Slot]
-	if !ok || mu == nil {
+	s, mu, wiping, ok := k.slot(req.Slot)
+	if !ok {
 		return KeeperResponse{Error: fmt.Sprintf("no slot %d", req.Slot)}
 	}
 	if !validKeeperID(req.WorkspaceID) || req.Op == KeeperOpClaim && req.WorkspaceID == "" {
@@ -145,13 +197,16 @@ func (k *keeper) dispatch(ctx context.Context, req KeeperRequest) KeeperResponse
 		if err != nil {
 			return KeeperResponse{Error: err.Error()}
 		}
-		st.Busy = k.wiping[s.N].Load()
+		st.Busy = wiping.Load()
 		return KeeperResponse{OK: true, State: &st}
 	case KeeperOpClaim:
 		if !mu.TryLock() {
 			return KeeperResponse{Error: fmt.Sprintf("slot %d is busy (being wiped)", s.N)}
 		}
 		defer mu.Unlock()
+		if err := k.sameSlot(s, mu); err != nil {
+			return KeeperResponse{Error: err.Error()}
+		}
 		st, err := k.load(s.N)
 		if err != nil {
 			return KeeperResponse{Error: err.Error()}
@@ -182,8 +237,11 @@ func (k *keeper) dispatch(ctx context.Context, req KeeperRequest) KeeperResponse
 			return KeeperResponse{Error: fmt.Sprintf("slot %d is busy (being wiped)", s.N)}
 		}
 		defer mu.Unlock()
-		k.wiping[s.N].Store(true)
-		defer k.wiping[s.N].Store(false)
+		if err := k.sameSlot(s, mu); err != nil {
+			return KeeperResponse{Error: err.Error()}
+		}
+		wiping.Store(true)
+		defer wiping.Store(false)
 		st, err := k.load(s.N)
 		if err != nil {
 			return KeeperResponse{Error: err.Error()}
@@ -340,7 +398,7 @@ func (k *keeper) wipeSlot(ctx context.Context, s Slot) (int64, error) {
 	removeSharedFiles(s.UID, k.logf)
 	// No setuid/setgid file of a slot may hand this uid (or any slot's)
 	// out again: hard links in other slots' homes, copies anywhere.
-	sweepSlotSetugid(k.cfg, k.logf)
+	sweepSlotSetugid(k.config(), k.logf)
 
 	if err := killUIDCompletely(s.UID, s.GID); err != nil {
 		return freed, err
@@ -420,15 +478,13 @@ func impostorPIDs(uid, gid int) []int {
 
 // purgeUID is what removing a slot (shrinking, uninstall) needs: the
 // supervisor gone, nothing scheduled, nothing running.
-func purgeUID(s Slot, logf func(string, ...any)) {
+func purgeUID(s Slot, logf func(string, ...any)) error {
 	_, _ = run("/bin/launchctl", "bootout", "system/"+SupervisorLabel(s.N))
 	if !inIDRange(s.UID) {
-		return
+		return nil
 	}
 	purgeScheduled(s, logf)
-	if err := killUIDCompletely(s.UID, s.GID); err != nil {
-		logf("%v", err)
-	}
+	return killUIDCompletely(s.UID, s.GID)
 }
 
 // purgeScheduled removes the uid's crontab and at jobs.

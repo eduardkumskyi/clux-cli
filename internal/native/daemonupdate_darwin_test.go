@@ -59,6 +59,7 @@ func newTestUpdater(t *testing.T, installed string) *testUpdater {
 	}
 	os.WriteFile(tu.bin, []byte("old binary"), 0o755)
 	cfg := Config{Version: configVersion, OwnerUID: os.Getuid(), BinaryPath: tu.bin, CLIVersion: installed,
+		SlotsGID: 440, CtlGID: 441, ProxyPort: DefaultProxyPort,
 		Slots: []Slot{{1, "_clux1", 431, 431}, {2, "_clux2", 433, 433}}}
 	b, _ := json.Marshal(cfg)
 	os.WriteFile(tu.conf, b, 0o644)

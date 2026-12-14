@@ -66,6 +66,15 @@ type Options struct {
 	// slot (nil = it is). Default: the root pf daemon's status must be
 	// active and cover this slot's uid.
 	PFCheck func() error
+	// PFUncovered reports that a fresh pf status says pf does not confine
+	// this slot's uid now (disabled, rules or anchor not loaded, or the uid
+	// not in them -- an older installer rewrote the rules): running
+	// workspaces are then stopped. A status that is
+	// stale or unreadable (the pf daemon restarting) is not "uncovered":
+	// the kernel keeps the last rules. Default: from the pf status.
+	PFUncovered func() bool
+	// PFWatchEvery is how often PFUncovered is checked (default 2 s).
+	PFWatchEvery time.Duration
 	// SlotClaim reports why workspace id may not start in this slot (nil =
 	// it may). Default: root's slot keeper must have recorded id as the
 	// slot's holder (a claim only succeeds on a slot root wiped), so a
@@ -148,6 +157,13 @@ func NewServer(opts Options) (*Server, error) {
 		uid := slot.UID
 		opts.PFCheck = func() error { return pfCheck(uid) }
 	}
+	if opts.PFUncovered == nil {
+		uid := slot.UID
+		opts.PFUncovered = func() bool { return pfUncovered(uid) }
+	}
+	if opts.PFWatchEvery <= 0 {
+		opts.PFWatchEvery = 2 * time.Second
+	}
 	if opts.SlotClaim == nil {
 		if opts.SkipUIDCheck {
 			opts.SlotClaim = func(string) error { return nil }
@@ -189,6 +205,42 @@ func pfCheck(uid int) error {
 		return fmt.Errorf("pf rules do not cover uid %d (re-run `sudo clux native install`)", uid)
 	}
 	return nil
+}
+
+// pfUncovered: a fresh pf status says pf does not confine uid now.
+func pfUncovered(uid int) bool {
+	st, err := native.ReadPFStatus()
+	return err == nil && st.Uncovers(uid, time.Now())
+}
+
+// watchPF stops every running workspace of the slot as soon as pf is in
+// force without covering the slot's uid: its agent would otherwise run with
+// unconfined network access.
+func (s *Server) watchPF(ctx context.Context) {
+	t := time.NewTicker(s.opts.PFWatchEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if !s.opts.PFUncovered() {
+			continue
+		}
+		s.mu.Lock()
+		var ids []string
+		for id := range s.procs {
+			ids = append(ids, id)
+		}
+		s.mu.Unlock()
+		for _, id := range ids {
+			s.opts.Logf("pf no longer covers %s (uid %d): stopping workspace %s", s.slot.User, s.slot.UID, id)
+			if err := s.withLock(ctx, func() error { s.stopAll(ctx, id); return nil }); err != nil {
+				s.opts.Logf("stopping workspace %s: %v", id, err)
+			}
+		}
+	}
 }
 
 // slotClaim: root's record of slot n must name workspace id as its holder.
@@ -283,6 +335,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		<-ctx.Done()
 		l.Close()
 	}()
+	go s.watchPF(ctx)
 	for {
 		c, err := l.Accept()
 		if err != nil {
