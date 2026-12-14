@@ -82,16 +82,19 @@ func (c *Capabilities) Collect(ctx context.Context) map[string]any {
 		pf = "active"
 	}
 	xc, rts := c.xcodeInfo(ctx, now())
-	total := len(cfg.Slots)
+	// The pool grows on demand (the slot keeper adds a slot when a new
+	// workspace finds none free), so the capacity is MaxSlots, and "free"
+	// is how many more native workspaces may exist.
+	total := MaxSlots
 	free := total
 	if c.FreeSlots != nil {
 		free = c.FreeSlots()
 	}
 	agentUser := ""
-	if total > 0 {
+	if n := len(cfg.Slots); n > 0 {
 		agentUser = cfg.Slots[0].User
-		if total > 1 {
-			agentUser += ".." + cfg.Slots[total-1].User
+		if n > 1 {
+			agentUser += ".." + cfg.Slots[n-1].User
 		}
 	}
 	caps["native_macos"] = map[string]any{
@@ -107,7 +110,8 @@ func (c *Capabilities) Collect(ctx context.Context) map[string]any {
 		// owner when it is behind the CLI, even while no supervisor answers.
 		"daemon_version": cfg.CLIVersion,
 		// Each native workspace holds one slot (agent user) while it
-		// exists; with none free, workspace.start fails.
+		// exists; slots are added on demand up to slots_total, so with
+		// none free, workspace.start fails.
 		"slots_total": total,
 		"slots_free":  free,
 	}

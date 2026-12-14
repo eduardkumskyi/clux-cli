@@ -5,7 +5,6 @@ package native
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -138,10 +137,12 @@ func (u *daemonUpdater) install(ctx context.Context, cfg *Config, tag string, bi
 	if err := os.Rename(staged, final); err != nil {
 		return fmt.Errorf("installing %s: %w", final, err)
 	}
-	next := *cfg
-	next.CLIVersion = tag
-	b, _ := json.MarshalIndent(next, "", "  ")
-	if err := writeFileSafe(u.configPath, append(b, '\n'), 0o644, u.fileUID, u.fileGID); err != nil {
+	// Re-read under the config lock: the pool may have grown or shrunk
+	// since cfg was read.
+	if err := updateConfigFile(u.configPath, u.fileUID, u.fileGID, func(c *Config) error {
+		c.CLIVersion = tag
+		return nil
+	}); err != nil {
 		return fmt.Errorf("recording %s in %s: %w", tag, u.configPath, err)
 	}
 	return nil

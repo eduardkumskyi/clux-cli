@@ -59,28 +59,14 @@ func Install(opts InstallOptions) error {
 	}
 
 	prev := readPrevConfig(ConfigPath)
-	nSlots := opts.Slots
-	if nSlots == 0 {
-		nSlots = DefaultSlots
-		if prev.Version == configVersion && len(prev.Slots) > 0 {
-			nSlots = len(prev.Slots)
-		}
-	}
-	if nSlots < 1 || nSlots > MaxSlots {
+	if opts.Slots < 0 || opts.Slots > MaxSlots {
 		return fmt.Errorf("--slots must be 1-%d", MaxSlots)
 	}
-
-	// --- shrinking: never take a slot away from a workspace ---------------------
-	var removed []Slot
-	if prev.Version == configVersion && len(prev.Slots) > nSlots {
-		removed = prev.Slots[nSlots:]
-		for _, s := range removed {
-			if ids := slotWorkspaces(s); len(ids) > 0 {
-				return fmt.Errorf("slot %d (%s) still holds workspace(s) %s: delete them first, or keep --slots %d or more",
-					s.N, s.User, strings.Join(ids, ", "), s.N)
-			}
-		}
+	keep, removed, err := planSlots(prev, opts.Slots, slotWorkspaces)
+	if err != nil {
+		return err
 	}
+	nSlots := len(keep)
 
 	// --- the single-user layout (config version 1) --------------------------------
 	legacyUID := migrateLegacy(out)
@@ -105,7 +91,7 @@ func Install(opts InstallOptions) error {
 		return fmt.Errorf("%s and %s share gid %d; delete one of the groups and re-run", SlotsGroup, CtlGroup, slotsGID)
 	}
 	slots := make([]Slot, 0, nSlots)
-	for n := 1; n <= nSlots; n++ {
+	for _, n := range keep {
 		s, err := ensureSlotUser(n, uids, gids)
 		if err != nil {
 			return err
@@ -119,12 +105,26 @@ func Install(opts InstallOptions) error {
 		return err
 	}
 	_, _ = run("/usr/bin/dscacheutil", "-flushcache")
-	step("%d slot user(s) %s..%s (own groups, not in staff/admin), group %s (gid %d)",
-		nSlots, slots[0].User, slots[len(slots)-1].User, SlotsGroup, slotsGID)
+	step("%d slot user(s) %s (own groups, not in staff/admin; more are added on demand, up to %d), group %s (gid %d)",
+		nSlots, strings.Join(slotUserNames(slots), ", "), MaxSlots, SlotsGroup, slotsGID)
 	step("control group %s (gid %d) = {%s}", CtlGroup, ctlGID, owner.Username)
 
 	for _, s := range removed {
 		removeSlot(out, s)
+	}
+	// Accounts the daemon could not delete when it shrank the pool: an
+	// install usually runs from a terminal that may delete them (Full Disk
+	// Access); whatever is left stays retired (blocked by pf).
+	var retired []Slot
+	for _, s := range prev.Retired {
+		if containsInt(keep, s.N) {
+			continue // in the pool again (ensureSlotUser reused it)
+		}
+		if retireAccount(s) {
+			fmt.Fprintf(out, "[ OK ] deleted the account of removed slot %d (%s)\n", s.N, s.User)
+			continue
+		}
+		retired = append(retired, s)
 	}
 
 	// --- directories ------------------------------------------------------------------
@@ -204,7 +204,7 @@ func Install(opts InstallOptions) error {
 	}
 	cfg := Config{
 		Version: configVersion, OwnerUID: ownerUID, OwnerUser: owner.Username, OwnerHome: owner.HomeDir,
-		Slots: slots, SlotsGID: slotsGID, CtlGID: ctlGID,
+		Slots: slots, Retired: retired, SlotsGID: slotsGID, CtlGID: ctlGID,
 		ProxyPort: port, BinaryPath: bin, CLIVersion: opts.CLIVersion,
 		InstalledAt: time.Now().UTC().Format(time.RFC3339),
 	}
@@ -499,6 +499,18 @@ func ensureRuntimeRoot(ownerUID, ownerGID, slotsGID int, step func(string, ...an
 		return err
 	}
 	return runAs(ownerUID, ownerGID, nil, "/bin/mkdir", "-p", "-m", "0700", RuntimeRoot+"/cache")
+}
+
+// retireAccount tries to delete a removed slot's leftover account records;
+// true when none is left.
+func retireAccount(s Slot) bool {
+	ok := true
+	for _, rec := range []string{"/Users/" + s.User, "/Groups/" + s.User} {
+		if err := dsDelete(rec); err != nil {
+			ok = false
+		}
+	}
+	return ok
 }
 
 // slotWorkspaces lists the workspace dirs in slot s's home, read with the

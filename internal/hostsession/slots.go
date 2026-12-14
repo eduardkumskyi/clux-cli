@@ -15,47 +15,70 @@ import (
 // (~/.clux/native-slots.json). A workspace keeps its slot from its first
 // start until it is deleted, because its files live in that slot user's
 // home and nothing else may read them; a slot therefore holds at most one
-// workspace and the pool size bounds how many native workspaces exist.
+// workspace. The pool itself grows and shrinks (root's slot keeper), so the
+// map only records who holds what; the candidates come from the caller.
+//
+// Each assignment also records the backend host it was made for, so a
+// reconcile against one host's workspace list (NativeRuntime.Reconcile)
+// never touches another account's workspaces on the same Mac. Entries from
+// before that field have host 0 ("unknown") until a reconcile finds them on
+// its host's list.
 type SlotMap struct {
-	path  string
-	total int
+	path string
 
-	mu sync.Mutex
-	m  map[string]int
+	mu    sync.Mutex
+	m     map[string]int
+	hosts map[string]int64
+}
+
+// SlotEntry is one assignment.
+type SlotEntry struct {
+	Slot int
+	// Host is the backend host id it was made for (0: unknown, older map).
+	Host int64
+}
+
+type slotMapFile struct {
+	Workspaces map[string]int   `json:"workspaces"`
+	Hosts      map[string]int64 `json:"hosts,omitempty"`
 }
 
 // LoadSlotMap reads the assignments (a missing file is an empty map).
-// total is the number of installed slots.
-func LoadSlotMap(path string, total int) (*SlotMap, error) {
-	s := &SlotMap{path: path, total: total, m: map[string]int{}}
+func LoadSlotMap(path string) (*SlotMap, error) {
+	s := &SlotMap{path: path, m: map[string]int{}, hosts: map[string]int64{}}
 	b, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
 	if len(b) > 0 {
-		var f struct {
-			Workspaces map[string]int `json:"workspaces"`
-		}
+		var f slotMapFile
 		if err := json.Unmarshal(b, &f); err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
 		for id, n := range f.Workspaces {
 			if n >= 1 {
 				s.m[id] = n
+				if h := f.Hosts[id]; h > 0 {
+					s.hosts[id] = h
+				}
 			}
 		}
 	}
 	return s, nil
 }
 
-// Total is the number of installed slots.
-func (s *SlotMap) Total() int { return s.total }
-
-// Free counts the installed slots no workspace holds.
-func (s *SlotMap) Free() int {
+// Held counts the workspaces holding a slot.
+func (s *SlotMap) Held() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.total - len(s.usedLocked())
+	return len(s.m)
+}
+
+// Used reports which slot numbers are held.
+func (s *SlotMap) Used() map[int]bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.usedLocked()
 }
 
 // Lookup returns the slot workspace id holds.
@@ -66,28 +89,58 @@ func (s *SlotMap) Lookup(id string) (int, bool) {
 	return n, ok
 }
 
-// Assign returns id's slot, assigning the lowest free one on first use.
-// usable vets a candidate (the slot's supervisor answers and holds no other
-// workspace's files); slots it rejects are skipped.
-func (s *SlotMap) Assign(id string, usable func(slot int) bool) (int, error) {
+// Snapshot copies every assignment.
+func (s *SlotMap) Snapshot() map[string]SlotEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]SlotEntry, len(s.m))
+	for id, n := range s.m {
+		out[id] = SlotEntry{Slot: n, Host: s.hosts[id]}
+	}
+	return out
+}
+
+// Assign returns id's slot. On first use it takes the lowest of
+// candidates that nobody holds and that usable accepts (the slot's
+// supervisor answers, holds no other workspace's files, root reports it
+// wiped). ok is false when no candidate is free: the caller grows the pool.
+// host is the backend host the workspace belongs to (0 if unknown).
+func (s *SlotMap) Assign(id string, host int64, candidates []int, usable func(slot int) bool) (slot int, ok bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if n, ok := s.m[id]; ok {
-		return n, nil
+		return n, true, nil
 	}
+	sorted := append([]int(nil), candidates...)
+	sort.Ints(sorted)
 	used := s.usedLocked()
-	for n := 1; n <= s.total; n++ {
-		if used[n] || (usable != nil && !usable(n)) {
+	for _, n := range sorted {
+		if n < 1 || used[n] || (usable != nil && !usable(n)) {
 			continue
 		}
 		s.m[id] = n
+		if host > 0 {
+			s.hosts[id] = host
+		}
 		if err := s.saveLocked(); err != nil {
 			delete(s.m, id)
-			return 0, err
+			delete(s.hosts, id)
+			return 0, false, err
 		}
-		return n, nil
+		return n, true, nil
 	}
-	return 0, fmt.Errorf("all %d native slots in use; run `sudo clux native install --slots %d` to add more, or delete a native workspace", s.total, s.total+1)
+	return 0, false, nil
+}
+
+// SetHost records the backend host an assignment belongs to.
+func (s *SlotMap) SetHost(id string, host int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.m[id]; !ok || host <= 0 || s.hosts[id] == host {
+		return nil
+	}
+	s.hosts[id] = host
+	return s.saveLocked()
 }
 
 // Release frees id's slot (after the slot was wiped).
@@ -98,15 +151,14 @@ func (s *SlotMap) Release(id string) error {
 		return nil
 	}
 	delete(s.m, id)
+	delete(s.hosts, id)
 	return s.saveLocked()
 }
 
 func (s *SlotMap) usedLocked() map[int]bool {
 	used := map[int]bool{}
 	for _, n := range s.m {
-		if n <= s.total {
-			used[n] = true
-		}
+		used[n] = true
 	}
 	return used
 }
@@ -115,14 +167,11 @@ func (s *SlotMap) saveLocked() error {
 	if s.path == "" {
 		return nil
 	}
-	ids := make([]string, 0, len(s.m))
-	for id := range s.m {
-		ids = append(ids, id)
+	f := slotMapFile{Workspaces: s.m}
+	if len(s.hosts) > 0 {
+		f.Hosts = s.hosts
 	}
-	sort.Strings(ids)
-	b, err := json.MarshalIndent(struct {
-		Workspaces map[string]int `json:"workspaces"`
-	}{s.m}, "", "  ")
+	b, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
 		return err
 	}

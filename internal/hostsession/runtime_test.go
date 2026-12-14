@@ -188,7 +188,7 @@ func TestNativeRuntimeStart(t *testing.T) {
 	inst := &fakeInstaller{}
 	p := egress.New([]byte("k"), "")
 	kp := &fakeKeeper{}
-	n := &NativeRuntime{Supervisor: one(sup), Slots: testSlots(t, 1), Keeper: kp, Installer: inst, Egress: p, ProxyPort: 47821}
+	n := &NativeRuntime{Supervisor: one(sup), Pool: kp.pool(1), Slots: testSlots(t), Keeper: kp, Installer: inst, Egress: p, ProxyPort: 47821}
 	res, err := n.Start(context.Background(), decode(t, nativeStart))
 	if err != nil {
 		t.Fatal(err)
@@ -216,7 +216,8 @@ func TestNativeRuntimeStart(t *testing.T) {
 }
 
 func TestNativeRuntimeValidatesInput(t *testing.T) {
-	n := &NativeRuntime{Supervisor: one(&fakeSupervisor{}), Slots: testSlots(t, 2), Keeper: &fakeKeeper{}, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821}
+	kp := &fakeKeeper{}
+	n := &NativeRuntime{Supervisor: one(&fakeSupervisor{}), Pool: kp.pool(2), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821}
 	for _, mut := range []func(map[string]any){
 		func(f map[string]any) { delete(f, "sidecar_bundle") },
 		func(f map[string]any) { delete(f, "hmac_secret") },
@@ -236,11 +237,11 @@ func TestNativeRuntimeDeleteAndErrors(t *testing.T) {
 	p := egress.New([]byte("k"), "")
 	p.SetPolicy("12", egress.Policy{})
 	kp := &fakeKeeper{}
-	n := &NativeRuntime{Supervisor: one(sup), Slots: testSlots(t, 2), Keeper: kp, Installer: &fakeInstaller{}, Egress: p, ProxyPort: 47821}
-	if _, err := n.Slots.Assign("12", nil); err != nil {
+	n := &NativeRuntime{Supervisor: one(sup), Pool: kp.pool(3), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: p, ProxyPort: 47821}
+	if _, ok, err := n.Slots.Assign("12", 0, []int{1, 2}, nil); err != nil || !ok {
 		t.Fatal(err)
 	}
-	if _, err := n.Slots.Assign("13", nil); err != nil {
+	if _, ok, err := n.Slots.Assign("13", 0, []int{1, 2}, nil); err != nil || !ok {
 		t.Fatal(err)
 	}
 	res, err := n.Delete(context.Background(), decode(t, `{"runtime":"native_macos","workspace_id":12}`))
@@ -250,12 +251,14 @@ func TestNativeRuntimeDeleteAndErrors(t *testing.T) {
 	if _, ok := p.Policy("12"); ok {
 		t.Fatal("delete must drop the egress policy")
 	}
-	if _, ok := n.Slots.Lookup("12"); ok || n.Slots.Free() != 1 {
+	if _, ok := n.Slots.Lookup("12"); ok || n.Slots.Held() != 1 {
 		t.Fatal("delete must free the slot")
 	}
 	// The wipe is root's; the supervisor (the agent's uid) is not asked.
-	if len(kp.log) != 1 || kp.log[0] != "wipe 1 12" {
-		t.Fatalf("keeper calls %v", kp.log)
+	// Then the idle slots go back to root, highest first: 3 and 1 are
+	// free; 2 is held, and one slot always stays... here 2 (held) is it.
+	if got := strings.Join(kp.log, ","); got != "wipe 1 12,remove 3,remove 1" {
+		t.Fatalf("keeper calls %v", got)
 	}
 	for _, r := range sup.reqs {
 		if r.Op == supervisor.OpDelete {
@@ -278,6 +281,7 @@ func TestNativeRuntimeDeleteAndErrors(t *testing.T) {
 		t.Fatal("supervisor error swallowed")
 	}
 	kp.wipeErr = errors.New("processes of uid 405 keep coming back")
+	kp.set(native.SlotState{Slot: 2, Known: true, ClaimedBy: "13"})
 	if _, err := n.Delete(context.Background(), decode(t, `{"workspace_id":13}`)); err == nil {
 		t.Fatal("wipe error swallowed")
 	}
@@ -286,12 +290,189 @@ func TestNativeRuntimeDeleteAndErrors(t *testing.T) {
 	}
 }
 
+// Finding (workspace 618): the host was stopped while workspace.delete
+// waited for root's wipe ("native slot 1: context canceled"). Root finished
+// the wipe anyway, but the assignment stayed, so the slot counted as taken
+// forever. A delete whose wipe call fails while root reports the slot wiped
+// and unheld now just drops the assignment; and ReleaseStale (host start)
+// drops such assignments without any delete.
+func TestNativeRuntimeReleasesSlotsRootAlreadyWiped(t *testing.T) {
+	kp := &fakeKeeper{}
+	n := &NativeRuntime{Supervisor: one(&fakeSupervisor{}), Pool: kp.pool(3), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821}
+	n.Slots.Assign("618", 0, []int{1}, nil)
+	n.Slots.Assign("622", 0, []int{3}, nil)
+	n.Slots.Assign("700", 0, []int{2}, nil)
+	kp.set(native.SlotState{Slot: 3, Known: true, ClaimedBy: "622"})
+	kp.set(native.SlotState{Slot: 2, Known: true}) // dirty: a wipe is due
+	// Slot 1: wiped, unheld (state default). The wipe call itself fails.
+	kp.wipeErr = context.Canceled
+	if _, err := n.Delete(context.Background(), decode(t, `{"workspace_id":618}`)); err != nil {
+		t.Fatalf("delete of an already wiped slot: %v", err)
+	}
+	if _, ok := n.Slots.Lookup("618"); ok {
+		t.Fatal("assignment kept although root wiped the slot")
+	}
+	// A dirty or held slot is never released on a failed wipe.
+	if _, err := n.Delete(context.Background(), decode(t, `{"workspace_id":700}`)); err == nil {
+		t.Fatal("failed wipe of a dirty slot reported as success")
+	}
+	kp.wipeErr = nil
+
+	// ReleaseStale: only the assignment root reports wiped and unheld goes.
+	m := testSlots(t)
+	m.Assign("618", 0, []int{1}, nil)
+	m.Assign("622", 0, []int{3}, nil)
+	kp.set(native.SlotState{Slot: 1, Known: true, Clean: true})
+	n2 := &NativeRuntime{Supervisor: one(&fakeSupervisor{}), Pool: kp.pool(3), Slots: m, Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821}
+	kp.log = nil
+	n2.ReleaseStale(context.Background())
+	if _, ok := m.Lookup("618"); ok {
+		t.Fatal("stale assignment of a wiped slot kept")
+	}
+	if s, ok := m.Lookup("622"); !ok || s != 3 {
+		t.Fatal("live assignment dropped")
+	}
+	// Slot 2 is dirty (not free): kept; slot 1 is free: handed back.
+	if got := strings.Join(kp.log, ","); got != "remove 1" {
+		t.Fatalf("keeper calls %v", got)
+	}
+}
+
+// The pool grows when a new workspace finds no free slot, and an older
+// daemon that can't grow it yields a clear message.
+func TestNativeRuntimeGrowsThePool(t *testing.T) {
+	kp := &fakeKeeper{}
+	sups := map[int]*fakeSupervisor{1: {}, 2: {}, 3: {}}
+	n := &NativeRuntime{
+		Supervisor: func(i int) SupervisorCaller { return sups[i] },
+		Pool:       kp.pool(1), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821,
+		HostID: func() int64 { return 317 },
+	}
+	start := func(id string) error {
+		f := decode(t, nativeStart)
+		f["workspace_id"] = id
+		_, err := n.Start(context.Background(), f)
+		return err
+	}
+	if err := start("12"); err != nil {
+		t.Fatal(err)
+	}
+	if err := start("13"); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := n.Slots.Lookup("13"); s != 2 {
+		t.Fatalf("13 -> slot %d, want the added slot 2", s)
+	}
+	if got := strings.Join(kp.log, ","); got != "claim 1 12,add 2,claim 2 13" {
+		t.Fatalf("keeper calls %v", got)
+	}
+	if e := n.Slots.Snapshot()["13"]; e.Host != 317 {
+		t.Fatalf("assignment host %d", e.Host)
+	}
+	kp.addErr = fmt.Errorf("%w (unknown op)", native.ErrKeeperOpUnsupported)
+	err := start("14")
+	if err == nil || !strings.Contains(err.Error(), "all 2 native slots in use and the native daemon can't add more") {
+		t.Fatalf("old daemon: %v", err)
+	}
+	kp.addErr = errors.New("the native slot pool is full (32 slots)")
+	if err := start("14"); err == nil || !strings.Contains(err.Error(), "pool is full") {
+		t.Fatalf("full pool: %v", err)
+	}
+}
+
+// Deletes that happened while the Mac was off: the backend's list at
+// registration decides. Only assignments made for this host and missing
+// from the list are wiped; another host's (account's) and unknown-host
+// ones are left alone; no list means no wipe at all.
+func TestNativeRuntimeReconcile(t *testing.T) {
+	kp := &fakeKeeper{}
+	n := &NativeRuntime{Supervisor: one(&fakeSupervisor{}), Pool: kp.pool(5), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821}
+	n.Slots.Assign("10", 317, []int{1}, nil) // ours, still exists
+	n.Slots.Assign("11", 317, []int{2}, nil) // ours, deleted while away
+	n.Slots.Assign("12", 400, []int{3}, nil) // another account's host
+	n.Slots.Assign("13", 0, []int{4}, nil)   // older map entry, on the list
+	n.Slots.Assign("14", 0, []int{5}, nil)   // older map entry, not on the list
+	for i, id := range []string{"10", "11", "12", "13", "14"} {
+		kp.set(native.SlotState{Slot: i + 1, Known: true, ClaimedBy: id})
+	}
+	before := n.Slots.Snapshot()
+
+	n.Reconcile(context.Background(), 317, nil, before) // older backend: no list
+	if n.Slots.Held() != 5 || len(kp.log) != 0 {
+		t.Fatalf("no list must change nothing: held %d, calls %v", n.Slots.Held(), kp.log)
+	}
+	n.Reconcile(context.Background(), 317, []string{"10", "13"}, before)
+	if _, ok := n.Slots.Lookup("11"); ok {
+		t.Fatal("deleted workspace's slot kept")
+	}
+	for _, id := range []string{"10", "12", "13", "14"} {
+		if _, ok := n.Slots.Lookup(id); !ok {
+			t.Fatalf("workspace %s lost its slot", id)
+		}
+	}
+	if e := n.Slots.Snapshot()["13"]; e.Host != 317 {
+		t.Fatal("an older entry on the list must be adopted by this host")
+	}
+	if got := strings.Join(kp.log, ","); got != "wipe 2 11,remove 2" {
+		t.Fatalf("keeper calls %v", got)
+	}
+	// An assignment made after the snapshot is never touched.
+	kp.log = nil
+	n.Slots.Assign("15", 317, []int{2}, nil)
+	kp.set(native.SlotState{Slot: 2, Known: true, ClaimedBy: "15"})
+	n.Reconcile(context.Background(), 317, []string{"10", "13"}, before)
+	if _, ok := n.Slots.Lookup("15"); !ok || strings.Contains(strings.Join(kp.log, ","), "wipe") {
+		t.Fatalf("new assignment touched: %v", kp.log)
+	}
+}
+
 // fakeKeeper models root's slot keeper: slots are wiped and free unless
 // states says otherwise.
 type fakeKeeper struct {
 	states  map[int]native.SlotState
 	wipeErr error
+	addErr  error
 	log     []string
+	slots   []int
+}
+
+// pool sets the installed slots to 1..n and returns NativeRuntime.Pool.
+func (f *fakeKeeper) pool(n int) func() ([]int, error) {
+	f.slots = nil
+	for i := 1; i <= n; i++ {
+		f.slots = append(f.slots, i)
+	}
+	return func() ([]int, error) { return append([]int(nil), f.slots...), nil }
+}
+
+func (f *fakeKeeper) AddSlot(context.Context) (native.Slot, error) {
+	if f.addErr != nil {
+		return native.Slot{}, f.addErr
+	}
+	n := 1
+	for ; ; n++ {
+		taken := false
+		for _, s := range f.slots {
+			taken = taken || s == n
+		}
+		if !taken {
+			break
+		}
+	}
+	f.slots = append(f.slots, n)
+	f.log = append(f.log, fmt.Sprintf("add %d", n))
+	return native.Slot{N: n, User: native.SlotUser(n), UID: 430 + n, GID: 430 + n}, nil
+}
+
+func (f *fakeKeeper) RemoveSlot(_ context.Context, n int) error {
+	f.log = append(f.log, fmt.Sprintf("remove %d", n))
+	for i, s := range f.slots {
+		if s == n {
+			f.slots = append(f.slots[:i], f.slots[i+1:]...)
+			return nil
+		}
+	}
+	return fmt.Errorf("no slot %d", n)
 }
 
 func (f *fakeKeeper) state(n int) native.SlotState {
@@ -351,7 +532,7 @@ func TestNativeRuntimeReusesOnlyRootWipedSlots(t *testing.T) {
 	sups := map[int]*fakeSupervisor{1: {}, 2: {}, 3: {}, 4: {}}
 	n := &NativeRuntime{
 		Supervisor: func(i int) SupervisorCaller { return sups[i] },
-		Slots:      testSlots(t, 4), Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821,
+		Pool:       kp.pool(4), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821,
 	}
 	start := func(id string) error {
 		f := decode(t, nativeStart)
@@ -373,10 +554,11 @@ func TestNativeRuntimeReusesOnlyRootWipedSlots(t *testing.T) {
 	kp.log = nil
 	kp.set(native.SlotState{Slot: 4, Known: true})
 	kp.wipeErr = errors.New("wipe failed")
+	kp.addErr = errors.New("no more slots")
 	if err := start("13"); err == nil {
 		t.Fatal("got a slot although the only candidate could not be wiped")
 	}
-	kp.wipeErr = nil
+	kp.wipeErr, kp.addErr = nil, nil
 
 	// A pre-keeper slot holding only this workspace's files is continued
 	// (Claim adopts), without a wipe.
@@ -395,9 +577,9 @@ func one(s SupervisorCaller) func(int) SupervisorCaller {
 	return func(int) SupervisorCaller { return s }
 }
 
-func testSlots(t *testing.T, n int) *SlotMap {
+func testSlots(t *testing.T) *SlotMap {
 	t.Helper()
-	m, err := LoadSlotMap(filepath.Join(t.TempDir(), "native-slots.json"), n)
+	m, err := LoadSlotMap(filepath.Join(t.TempDir(), "native-slots.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,14 +587,15 @@ func testSlots(t *testing.T, n int) *SlotMap {
 }
 
 // Each workspace gets a slot of its own for its whole life; with all slots
-// held, a start fails with a clear message.
+// held, the pool grows.
 func TestNativeRuntimeAssignsSlots(t *testing.T) {
-	sups := map[int]*fakeSupervisor{1: {}, 2: {resident: []string{"77"}}, 3: {}}
+	sups := map[int]*fakeSupervisor{1: {}, 2: {resident: []string{"77"}}, 3: {}, 4: {}}
 	path := filepath.Join(t.TempDir(), "native-slots.json")
-	slots, _ := LoadSlotMap(path, 3)
+	slots, _ := LoadSlotMap(path)
+	kp := &fakeKeeper{}
 	n := &NativeRuntime{
 		Supervisor: func(i int) SupervisorCaller { return sups[i] },
-		Slots:      slots, Keeper: &fakeKeeper{}, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821,
+		Pool:       kp.pool(3), Slots: slots, Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821,
 	}
 	start := func(id string) error {
 		f := decode(t, nativeStart)
@@ -438,13 +621,15 @@ func TestNativeRuntimeAssignsSlots(t *testing.T) {
 	if s, _ := slots.Lookup("12"); s != 1 {
 		t.Fatal("restart moved the workspace")
 	}
-	err := start("14")
-	if err == nil || !strings.Contains(err.Error(), "all 3 native slots in use; run `sudo clux native install --slots 4`") {
-		t.Fatalf("full pool: %v", err)
+	if err := start("14"); err != nil {
+		t.Fatalf("full pool must grow: %v", err)
+	}
+	if s, _ := slots.Lookup("14"); s != 4 {
+		t.Fatalf("14 -> slot %d, want the added slot 4", s)
 	}
 	for i, sup := range sups {
 		for _, r := range sup.reqs {
-			if r.Op == supervisor.OpStart && (i == 1) != (r.WorkspaceID == "12") {
+			if r.Op == supervisor.OpStart && i != 4 && (i == 1) != (r.WorkspaceID == "12") {
 				t.Fatalf("slot %d got start of workspace %s", i, r.WorkspaceID)
 			}
 			if r.Op == supervisor.OpStart && i == 2 {
@@ -453,12 +638,12 @@ func TestNativeRuntimeAssignsSlots(t *testing.T) {
 		}
 	}
 	// Persisted: a restarted host agent keeps the assignments.
-	again, err := LoadSlotMap(path, 3)
+	again, err := LoadSlotMap(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s, _ := again.Lookup("13"); s != 3 || again.Free() != 1 {
-		t.Fatalf("reloaded: 13 -> %d, free %d", s, again.Free())
+	if s, _ := again.Lookup("13"); s != 3 || again.Held() != 3 {
+		t.Fatalf("reloaded: 13 -> %d, held %d", s, again.Held())
 	}
 }
 

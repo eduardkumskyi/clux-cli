@@ -58,6 +58,25 @@ func RunPFD(ctx context.Context, opts PFDOptions) error {
 	if err != nil {
 		return fmt.Errorf("slot keeper: %w", err)
 	}
+	// Pool changes (keeperpool_darwin.go) reach the loop below, which owns
+	// the pf state; the keeper waits until pf covers the new uid set.
+	reconf := make(chan pfReconfig)
+	k.reconfigure = func(next *Config) error {
+		done := make(chan struct{})
+		select {
+		case reconf <- pfReconfig{cfg: next, done: done}:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(reconfigureTimeout):
+			return errors.New("the pf daemon did not take the new slot set")
+		}
+		select {
+		case <-done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	var restart <-chan struct{} // closed when an update wants this process replaced
 	if opts.SlotStatus != nil {
 		k.updater = newDaemonUpdater(opts.Version, opts.SlotStatus, logf)
@@ -69,8 +88,9 @@ func RunPFD(ctx context.Context, opts PFDOptions) error {
 	}
 	go k.serve(ctx, kl)
 
+	var ls []Listener
 	stop := func(why string) error {
-		d.load(base, true)
+		d.load(PFRules(d.uids, cfg.OwnerUID, cfg.ProxyPort, nil), true)
 		d.ports = 0
 		d.writeStatus()
 		logf("pf daemon stopping (%s); listener rules removed", why)
@@ -84,9 +104,17 @@ func RunPFD(ctx context.Context, opts PFDOptions) error {
 			return stop("signal")
 		case <-restart:
 			return stop("restarting onto the updated binary")
+		case r := <-reconf:
+			d.uids = r.cfg.AgentUIDs()
+			d.load(PFRules(d.uids, cfg.OwnerUID, cfg.ProxyPort, ls), true)
+			d.verify()
+			d.writeStatus()
+			logf("pf: agent uids now %v", d.uids)
+			close(r.done)
+			continue
 		case <-t.C:
 		}
-		ls, err := TCPListeners()
+		ls, err = TCPListeners()
 		if err != nil {
 			d.lastErr = err.Error()
 			ls = nil
@@ -107,6 +135,13 @@ func RunPFD(ctx context.Context, opts PFDOptions) error {
 			d.writeStatus()
 		}
 	}
+}
+
+// pfReconfig is a new slot set for the pf loop; done is closed once pf
+// holds rules for it and the status says so.
+type pfReconfig struct {
+	cfg  *Config
+	done chan struct{}
 }
 
 // pfctlFunc runs pfctl with args (and stdin, if any), returning stdout and,

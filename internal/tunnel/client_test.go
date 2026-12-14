@@ -281,3 +281,22 @@ func TestProbeTimeoutReportsProbeWindow(t *testing.T) {
 		t.Fatalf("want probe timeout error, got %v", err)
 	}
 }
+
+// Only a list that is really there, and fully readable, may make the host
+// wipe slots of deleted workspaces.
+func TestWorkspaceIDsFromAck(t *testing.T) {
+	if workspaceIDs(nil) != nil {
+		t.Fatal("absent list must stay nil")
+	}
+	if got := workspaceIDs([]any{}); got == nil || len(got) != 0 {
+		t.Fatalf("empty list: %#v", got)
+	}
+	if got := workspaceIDs([]any{float64(618), "622"}); len(got) != 2 || got[0] != "618" || got[1] != "622" {
+		t.Fatalf("ids: %#v", got)
+	}
+	for _, bad := range [][]any{{1.5}, {float64(-1)}, {""}, {true}, {nil}} {
+		if workspaceIDs(bad) != nil {
+			t.Errorf("malformed %#v accepted", bad)
+		}
+	}
+}

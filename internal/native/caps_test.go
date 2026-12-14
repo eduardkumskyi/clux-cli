@@ -106,7 +106,7 @@ func TestCapabilities(t *testing.T) {
 		"native_macos": map[string]any{
 			"installed": true, "agent_user": "_clux1.._clux3", "xcode_version": "16.4",
 			"simulator_runtimes": []string{"iOS 18.6"}, "sandbox": "active", "pf": "active",
-			"supervisor_version": "0.4.0", "daemon_version": "v0.5.2", "slots_total": 3, "slots_free": 1,
+			"supervisor_version": "0.4.0", "daemon_version": "v0.5.2", "slots_total": MaxSlots, "slots_free": 1,
 		},
 	}
 	if !reflect.DeepEqual(got, want) {

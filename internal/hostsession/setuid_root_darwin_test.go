@@ -258,7 +258,7 @@ func TestRootSetuidCannotCarryASlotUID(t *testing.T) {
 	// --- delete workspace A through the normal path --------------------------------
 	mapPath := filepath.Join(t.TempDir(), "native-slots.json")
 	os.WriteFile(mapPath, []byte(fmt.Sprintf(`{"workspaces":{%q:%d}}`, idA, A.N)), 0o600)
-	slots, err := LoadSlotMap(mapPath, len(cfg.Slots))
+	slots, err := LoadSlotMap(mapPath)
 	if err != nil {
 		t.Fatal(err)
 	}

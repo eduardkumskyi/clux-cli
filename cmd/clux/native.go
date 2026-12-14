@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -32,7 +34,7 @@ func runNative(args []string) error {
 	case "install":
 		fs := flag.NewFlagSet("native install", flag.ExitOnError)
 		owner := fs.String("owner", "", "account that runs `clux host start` (default: the user who ran sudo)")
-		slots := fs.Int("slots", 0, fmt.Sprintf("number of agent users = native workspaces that can exist at once (1-%d; default: keep the installed count, %d at first)", native.MaxSlots, native.DefaultSlots))
+		slots := fs.Int("slots", 0, fmt.Sprintf("agent users to have now (1-%d; default: keep the installed ones, %d at first). The pool also grows by itself when a new native workspace needs a slot and shrinks when workspaces are deleted", native.MaxSlots, native.DefaultSlots))
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -211,7 +213,10 @@ func runNativeStatus() error {
 			fmt.Printf("                 last error: %s\n", st.Error)
 		}
 	}
-	fmt.Printf("  slots:         %d (agent users, one workspace each; homes %s/<n>)\n", len(cfg.Slots), native.SlotsDir)
+	fmt.Printf("  slots:         %d (agent users, one workspace each, added and removed on demand up to %d; homes %s/<n>)\n", len(cfg.Slots), native.MaxSlots, native.SlotsDir)
+	for _, r := range cfg.Retired {
+		fmt.Printf("    retired %s (uid %d): removed slot whose account macOS kept; blocked by pf, deleted by the next `sudo clux native install` with Full Disk Access\n", r.User, r.UID)
+	}
 	for _, s := range slotsStatus(context.Background(), cfg) {
 		acct := "MISSING"
 		if u, err := user.Lookup(s.slot.User); err == nil && u.Uid == fmt.Sprint(s.slot.UID) {
@@ -331,6 +336,22 @@ type nativeHost struct {
 	cfg     *native.Config
 	proxy   *egress.Proxy
 	runtime *hostsession.NativeRuntime
+	// hostID is the backend host id of the current registration.
+	hostID atomic.Int64
+}
+
+// registered runs after each registration: assignments of workspaces the
+// backend no longer has (deleted while this computer was away) are wiped,
+// in the background. before is the assignment snapshot taken before the
+// register frame went out, so a workspace started after registering is
+// never mistaken for a deleted one. existing == nil: the backend sent no
+// list (older backend), nothing is wiped.
+func (nh *nativeHost) registered(ctx context.Context, hostID int64, existing []string, before map[string]hostsession.SlotEntry) {
+	nh.hostID.Store(hostID)
+	if existing == nil {
+		return
+	}
+	go nh.runtime.Reconcile(ctx, hostID, existing, before)
 }
 
 // setupNative starts the egress proxy when native mode is installed for
@@ -351,7 +372,7 @@ func setupNative(ctx context.Context, creds *config.Credentials, stateDir string
 		log.Printf("native runtime disabled: installed for %s (uid %d), not this user", ncfg.OwnerUser, ncfg.OwnerUID)
 		return nil
 	}
-	slots, err := hostsession.LoadSlotMap(filepath.Join(stateDir, filepath.Base(native.OwnerSlotMapFile)), len(ncfg.Slots))
+	slots, err := hostsession.LoadSlotMap(filepath.Join(stateDir, filepath.Base(native.OwnerSlotMapFile)))
 	if err != nil {
 		log.Printf("native runtime disabled: slot assignments: %v", err)
 		return nil
@@ -368,28 +389,64 @@ func setupNative(ctx context.Context, creds *config.Credentials, stateDir string
 		return nil
 	}
 	go proxy.Run(ctx)
-	clients := map[int]hostsession.SupervisorCaller{}
+	clients := &slotClients{m: map[int]hostsession.SupervisorCaller{}}
 	for _, s := range ncfg.Slots {
-		clients[s.N] = slotClient(s)
+		clients.m[s.N] = slotClient(s)
 	}
-	log.Printf("native macOS runtime enabled (%d slot(s), %d free; egress proxy on 127.0.0.1:%d)", slots.Total(), slots.Free(), ncfg.ProxyPort)
-	return &nativeHost{
-		cfg:   ncfg,
-		proxy: proxy,
-		runtime: &hostsession.NativeRuntime{
-			Supervisor: func(n int) hostsession.SupervisorCaller {
-				if c, ok := clients[n]; ok {
-					return c
-				}
-				return missingSlot(n)
-			},
-			Slots:     slots,
-			Keeper:    &native.KeeperClient{Socket: native.KeeperSocket},
-			Installer: newSidecarInstaller(native.RuntimeRoot, creds),
-			Egress:    proxy,
-			ProxyPort: ncfg.ProxyPort,
-		},
+	nh := &nativeHost{cfg: ncfg, proxy: proxy}
+	nh.runtime = &hostsession.NativeRuntime{
+		Supervisor: clients.get,
+		Pool:       nativePool,
+		Slots:      slots,
+		Keeper:     &native.KeeperClient{Socket: native.KeeperSocket},
+		Installer:  newSidecarInstaller(native.RuntimeRoot, creds),
+		Egress:     proxy,
+		ProxyPort:  ncfg.ProxyPort,
+		HostID:     nh.hostID.Load,
+		Logf:       log.Printf,
 	}
+	log.Printf("native macOS runtime enabled (%d slot(s) installed, %d native workspace(s); slots are added on demand, up to %d; egress proxy on 127.0.0.1:%d)",
+		len(ncfg.Slots), slots.Held(), native.MaxSlots, ncfg.ProxyPort)
+	// Assignments whose slot root already wiped (a delete interrupted by a
+	// stop of this agent) are dropped now; no backend needed.
+	go nh.runtime.ReleaseStale(ctx)
+	return nh
+}
+
+// nativePool reads the installed slot numbers (root's keeper changes them).
+func nativePool() ([]int, error) {
+	cfg, err := native.LoadConfig()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]int, len(cfg.Slots))
+	for i, s := range cfg.Slots {
+		out[i] = s.N
+	}
+	return out, nil
+}
+
+// slotClients caches one supervisor client per slot; a slot root added
+// after start is looked up in the config on first use.
+type slotClients struct {
+	mu sync.Mutex
+	m  map[int]hostsession.SupervisorCaller
+}
+
+func (c *slotClients) get(n int) hostsession.SupervisorCaller {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cl, ok := c.m[n]; ok {
+		return cl
+	}
+	if cfg, err := native.LoadConfig(); err == nil {
+		if s, ok := cfg.Slot(n); ok {
+			cl := slotClient(s)
+			c.m[n] = cl
+			return cl
+		}
+	}
+	return missingSlot(n)
 }
 
 // newSidecarInstaller installs native sidecar runtimes under root. Bundle
