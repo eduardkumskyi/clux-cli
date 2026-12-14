@@ -28,6 +28,7 @@ type SlotKeeper interface {
 	Wipe(ctx context.Context, slot int, id string) (int64, error)
 	AddSlot(ctx context.Context) (native.Slot, error)
 	RemoveSlot(ctx context.Context, slot int) error
+	Pool(ctx context.Context) (native.PoolInfo, error)
 }
 
 // RuntimeInstaller is the slice of sidecarrt.Installer the native runtime
@@ -59,10 +60,7 @@ type NativeRuntime struct {
 	Installer RuntimeInstaller
 	Egress    *egress.Proxy
 	ProxyPort int
-	// HostID is the backend host this agent is registered as (0: not yet);
-	// assignments record it (see SlotMap).
-	HostID func() int64
-	Logf   func(string, ...any)
+	Logf      func(string, ...any)
 
 	// poolMu serializes changes of who holds which slot with growing and
 	// shrinking the pool: an assignment not yet claimed at root looks
@@ -70,6 +68,15 @@ type NativeRuntime struct {
 	poolMu sync.Mutex
 	// reconciling: a Reconcile is running (one at a time).
 	reconciling atomic.Bool
+	// ident is who this agent is registered as (Registered); assignments
+	// record it and only its own are used.
+	ident atomic.Pointer[Identity]
+	// legacyOK: the backend sent no workspace list at registration (older
+	// backend), so assignments from before identities were recorded are
+	// used as before; with a list, only the listed ones are adopted.
+	legacyOK atomic.Bool
+	// elastic: root's daemon grows the pool (answers KeeperOpPool).
+	elastic atomic.Bool
 }
 
 func (n *NativeRuntime) logf(format string, args ...any) {
@@ -78,11 +85,77 @@ func (n *NativeRuntime) logf(format string, args ...any) {
 	}
 }
 
-func (n *NativeRuntime) hostID() int64 {
-	if n.HostID == nil {
+func (n *NativeRuntime) identity() Identity {
+	if p := n.ident.Load(); p != nil {
+		return *p
+	}
+	return Identity{}
+}
+
+// Registered records the registration: who this agent is now (backend,
+// host id) and, when the backend sent its list of this host's native
+// workspaces (existing != nil), adopts the assignments from before
+// identities were recorded that are on it (a pre-registration snapshot,
+// before). Call it before the session handles any command.
+func (n *NativeRuntime) Registered(ident Identity, existing []string, before map[string]SlotEntry) {
+	n.ident.Store(&ident)
+	n.legacyOK.Store(existing == nil)
+	if existing == nil || !ident.Known() {
+		return
+	}
+	on := make(map[string]bool, len(existing))
+	for _, id := range existing {
+		on[id] = true
+	}
+	for id, e := range before {
+		// Listed by this backend for this host: ours, whatever host id an
+		// older registration (same backend) or no record says.
+		if on[id] && (!e.Owner.Known() || e.Owner.Backend == ident.Backend) && e.Owner != ident {
+			if err := n.Slots.SetOwner(id, ident); err == nil {
+				n.logf("native: workspace %s (slot %d) is on this host's list; recorded as %s host %d", id, e.Slot, ident.Backend, ident.Host)
+			}
+		}
+	}
+}
+
+// mine reports whether an assignment may be used by this registration.
+// Before any registration (nothing can send commands then) entries from
+// before identities were recorded count as ours, as they always did.
+func (n *NativeRuntime) mine(e SlotEntry) bool {
+	if !e.Owner.Known() {
+		return n.ident.Load() == nil || n.legacyOK.Load()
+	}
+	return e.Owner == n.identity()
+}
+
+// FreeCapacity is how many more native workspaces may exist: up to
+// native.MaxSlots when root's daemon grows the pool, else the installed
+// slots nobody holds.
+func (n *NativeRuntime) FreeCapacity() int {
+	held := n.Slots.Used()
+	if n.elastic.Load() {
+		return max(native.MaxSlots-len(held), 0)
+	}
+	pool, err := n.pool()
+	if err != nil {
 		return 0
 	}
-	return n.HostID()
+	free := 0
+	for _, s := range pool {
+		if !held[s] {
+			free++
+		}
+	}
+	return free
+}
+
+// ProbePool asks root's daemon whether it grows the pool.
+func (n *NativeRuntime) ProbePool(ctx context.Context) {
+	if n.Keeper == nil {
+		return
+	}
+	_, err := n.Keeper.Pool(ctx)
+	n.elastic.Store(err == nil)
 }
 
 // Start implements Runtime. Docker-only fields (image, volume_name, cpu and
@@ -140,39 +213,85 @@ func (n *NativeRuntime) Start(ctx context.Context, frame map[string]any) (map[st
 }
 
 // assign returns id's slot, claimed at root, growing the pool when no
-// slot is free.
+// slot is free. An assignment of another backend/host is refused; one whose
+// slot root has removed (it was wiped first, so nothing is lost) is dropped
+// and replaced.
 func (n *NativeRuntime) assign(ctx context.Context, id string) (int, error) {
 	n.poolMu.Lock()
 	defer n.poolMu.Unlock()
-	usable := func(slot int) bool { return n.usable(ctx, slot, id) }
+	for attempt := 0; ; attempt++ {
+		slot, err := n.assignOnce(ctx, id)
+		if err != nil {
+			return 0, err
+		}
+		err = n.Keeper.Claim(ctx, slot, id)
+		if errors.Is(err, native.ErrNoSuchSlot) && attempt == 0 {
+			n.logf("native: slot %d of workspace %s is no longer in the pool; assigning another", slot, id)
+			if err := n.Slots.Release(id); err != nil {
+				return 0, err
+			}
+			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("native slot %d: %w", slot, err)
+		}
+		return slot, nil
+	}
+}
+
+// assignOnce returns id's slot (poolMu held), without claiming it.
+func (n *NativeRuntime) assignOnce(ctx context.Context, id string) (int, error) {
 	pool, err := n.pool()
 	if err != nil {
 		return 0, err
 	}
-	slot, ok, err := n.Slots.Assign(id, n.hostID(), pool, usable)
+	if e, ok := n.Slots.Entry(id); ok {
+		if !n.mine(e) {
+			return 0, fmt.Errorf("workspace id %s on this Mac belongs to another clux backend or host (%s host %d), whose files hold slot %d; it can't be started from here", id, e.Owner.Backend, e.Owner.Host, e.Slot)
+		}
+		if containsSlot(pool, e.Slot) {
+			if !e.Owner.Known() {
+				_ = n.Slots.SetOwner(id, n.identity())
+			}
+			return e.Slot, nil
+		}
+		n.logf("native: slot %d of workspace %s is no longer in the pool; assigning another", e.Slot, id)
+		if err := n.Slots.Release(id); err != nil {
+			return 0, err
+		}
+	}
+	usable := func(slot int) bool { return n.usable(ctx, slot, id) }
+	slot, ok, err := n.Slots.Assign(id, n.identity(), pool, usable)
+	if err != nil || ok {
+		return slot, err
+	}
+	added, err := n.Keeper.AddSlot(ctx)
+	if errors.Is(err, native.ErrKeeperOpUnsupported) {
+		n.elastic.Store(false)
+		return 0, fmt.Errorf("all %d native slots in use and the native daemon can't add more: run `clux update` (or `sudo clux native install --slots %d`), or delete a native workspace", len(pool), len(pool)+1)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("no free native slot, and adding one failed: %w", err)
+	}
+	n.elastic.Store(true)
+	n.logf("native: added slot %d (%s) for workspace %s", added.N, added.User, id)
+	slot, ok, err = n.Slots.Assign(id, n.identity(), []int{added.N}, usable)
 	if err != nil {
 		return 0, err
 	}
 	if !ok {
-		added, err := n.Keeper.AddSlot(ctx)
-		if errors.Is(err, native.ErrKeeperOpUnsupported) {
-			return 0, fmt.Errorf("all %d native slots in use and the native daemon can't add more: run `clux update` (or `sudo clux native install --slots %d`), or delete a native workspace", len(pool), len(pool)+1)
-		}
-		if err != nil {
-			return 0, fmt.Errorf("no free native slot, and adding one failed: %w", err)
-		}
-		n.logf("native: added slot %d (%s) for workspace %s", added.N, added.User, id)
-		if slot, ok, err = n.Slots.Assign(id, n.hostID(), []int{added.N}, usable); err != nil {
-			return 0, err
-		}
-		if !ok {
-			return 0, fmt.Errorf("the new native slot %d is not ready (its supervisor does not answer yet); try again", added.N)
-		}
-	}
-	if err := n.Keeper.Claim(ctx, slot, id); err != nil {
-		return 0, fmt.Errorf("native slot %d: %w", slot, err)
+		return 0, fmt.Errorf("the new native slot %d is not ready (its supervisor does not answer yet); try again", added.N)
 	}
 	return slot, nil
+}
+
+func containsSlot(pool []int, slot int) bool {
+	for _, s := range pool {
+		if s == slot {
+			return true
+		}
+	}
+	return false
 }
 
 func (n *NativeRuntime) pool() ([]int, error) {
@@ -198,7 +317,7 @@ func (n *NativeRuntime) usable(ctx context.Context, slot int, id string) bool {
 	}
 	ks, err := n.Keeper.State(ctx, slot)
 	switch {
-	case err != nil || ks.Busy:
+	case err != nil || ks.Busy || ks.Removing:
 		return false
 	case ks.Free() || ks.ClaimedBy == id:
 		return true
@@ -233,17 +352,18 @@ func (n *NativeRuntime) runtimesInUse(ctx context.Context) []string {
 }
 
 // Stop implements Runtime. The egress policy and the slot are kept for the
-// next start; a workspace that never got a slot has nothing to stop.
+// next start; a workspace that never got a slot (or whose id here belongs to
+// another backend/host) has nothing to stop.
 func (n *NativeRuntime) Stop(ctx context.Context, frame map[string]any) error {
 	id, err := n.id(frame)
 	if err != nil {
 		return err
 	}
-	slot, ok := n.Slots.Lookup(id)
-	if !ok {
+	e, ok := n.Slots.Entry(id)
+	if !ok || !n.mine(e) {
 		return nil
 	}
-	_, err = n.Supervisor(slot).Call(ctx, supervisor.Request{Op: supervisor.OpStop, WorkspaceID: id})
+	_, err = n.Supervisor(e.Slot).Call(ctx, supervisor.Request{Op: supervisor.OpStop, WorkspaceID: id})
 	return err
 }
 
@@ -251,12 +371,19 @@ func (n *NativeRuntime) Stop(ctx context.Context, frame map[string]any) error {
 // supervisor, which shares the agent's uid, is not asked), then the slot is
 // freed and, if the pool has more than it needs, handed back to root. A
 // failed wipe keeps the slot assigned -- unless root reports the slot wiped
-// and held by nobody: a wipe outlives a caller that gave up (the host was
-// stopped mid-delete), and then only the assignment is left to drop.
+// and held by nobody (or gone from the pool): a wipe outlives a caller that
+// gave up (the host was stopped mid-delete), and then only the assignment
+// is left to drop. Idempotent: a workspace without a slot here -- never
+// started, already deleted, or an id of another backend/host, whose files
+// are not touched -- is deleted with nothing to free.
 func (n *NativeRuntime) Delete(ctx context.Context, frame map[string]any) (map[string]any, error) {
 	id, err := n.id(frame)
 	if err != nil {
 		return nil, err
+	}
+	if e, ok := n.Slots.Entry(id); ok && !n.mine(e) {
+		n.logf("native: delete of workspace %s: slot %d holds the workspace of that id of %s host %d; not touched", id, e.Slot, e.Owner.Backend, e.Owner.Host)
+		return map[string]any{"freed_storage_gb": 0}, nil
 	}
 	freed, err := n.wipeAndRelease(ctx, id)
 	if err != nil {
@@ -278,10 +405,14 @@ func (n *NativeRuntime) wipeAndRelease(ctx context.Context, id string) (int64, e
 	freed, err := n.Keeper.Wipe(ctx, slot, id)
 	if err != nil {
 		st, serr := n.Keeper.State(context.WithoutCancel(ctx), slot)
-		if serr != nil || !st.Free() {
+		switch {
+		case errors.Is(serr, native.ErrNoSuchSlot):
+			n.logf("native: slot %d of workspace %s is no longer in the pool; releasing it", slot, id)
+		case serr == nil && st.Free():
+			n.logf("native: slot %d of workspace %s is already wiped and held by nobody (%v); releasing it", slot, id, err)
+		default:
 			return 0, fmt.Errorf("native slot %d: %w", slot, err)
 		}
-		n.logf("native: slot %d of workspace %s is already wiped and held by nobody (%v); releasing it", slot, id, err)
 	}
 	n.poolMu.Lock()
 	defer n.poolMu.Unlock()
@@ -294,7 +425,8 @@ func (n *NativeRuntime) wipeAndRelease(ctx context.Context, id string) (int64, e
 }
 
 // shrink hands slots nobody holds back to root, highest number first,
-// keeping native.MinSlots. Best effort: failures are logged.
+// keeping native.MinSlots; a slot whose removal failed half-way is retried.
+// Best effort: failures are logged.
 func (n *NativeRuntime) shrink(ctx context.Context) {
 	if n.Keeper == nil {
 		return
@@ -316,7 +448,7 @@ func (n *NativeRuntime) shrink(ctx context.Context) {
 			continue
 		}
 		st, err := n.Keeper.State(ctx, slot)
-		if err != nil || !st.Free() {
+		if err != nil || !st.Removable() {
 			continue // held (another account's agent on this Mac), dirty or busy
 		}
 		if err := n.Keeper.RemoveSlot(ctx, slot); err != nil {
@@ -332,24 +464,30 @@ func (n *NativeRuntime) shrink(ctx context.Context) {
 }
 
 // ReleaseStale drops assignments whose slot root reports wiped and held by
-// nobody (the workspace's files are gone, so nothing is lost: a later
-// start of it assigns a slot again), then shrinks the pool. It needs no
-// word from the backend; `clux host start` runs it at startup.
+// nobody, or no longer has (the workspace's files are gone, so nothing is
+// lost: a later start of it assigns a slot again), then shrinks the pool.
+// It needs no word from the backend; `clux host start` runs it at startup.
 func (n *NativeRuntime) ReleaseStale(ctx context.Context) {
 	if n.Keeper == nil {
 		return
 	}
+	n.ProbePool(ctx)
 	n.poolMu.Lock()
 	for id, e := range n.Slots.Snapshot() {
 		st, err := n.Keeper.State(ctx, e.Slot)
-		if err != nil || !st.Free() {
+		gone := errors.Is(err, native.ErrNoSuchSlot)
+		if !gone && (err != nil || !st.Free()) {
 			continue
 		}
 		if err := n.Slots.Release(id); err != nil {
 			n.logf("native: dropping the stale assignment of workspace %s: %v", id, err)
 			continue
 		}
-		n.logf("native: workspace %s held slot %d, which root has already wiped and nobody holds; dropped the stale assignment", id, e.Slot)
+		if gone {
+			n.logf("native: workspace %s held slot %d, which is no longer in the pool; dropped the stale assignment", id, e.Slot)
+		} else {
+			n.logf("native: workspace %s held slot %d, which root has already wiped and nobody holds; dropped the stale assignment", id, e.Slot)
+		}
 	}
 	n.poolMu.Unlock()
 	n.shrink(ctx)
@@ -357,15 +495,16 @@ func (n *NativeRuntime) ReleaseStale(ctx context.Context) {
 
 // Reconcile compares the assignments of before (taken before registering)
 // with existing, the backend's list of this host's native workspaces at
-// registration: an assignment made for this host whose workspace is not on
-// the list was deleted while this computer was away (and the delete never
-// reached it), so its slot is wiped and handed back. Assignments of other
-// hosts (another clux account on this Mac) are never touched; those from
-// before hosts were recorded are adopted when on the list and otherwise
-// left alone. Then ReleaseStale. existing == nil (an older backend sent no
-// list) does nothing.
-func (n *NativeRuntime) Reconcile(ctx context.Context, host int64, existing []string, before map[string]SlotEntry) {
-	if existing == nil || host <= 0 {
+// registration: an assignment recorded for this very backend and host whose
+// workspace is not on the list was deleted while this computer was away
+// (and the delete never reached it), so its slot is wiped and handed back.
+// Assignments of another backend or host, and those from before identities
+// were recorded (Registered adopts the listed ones), are never touched.
+// Then ReleaseStale. existing == nil (an older backend sent no list) does
+// nothing. Call Registered first.
+func (n *NativeRuntime) Reconcile(ctx context.Context, existing []string, before map[string]SlotEntry) {
+	ident := n.identity()
+	if existing == nil || !ident.Known() {
 		return
 	}
 	if !n.reconciling.CompareAndSwap(false, true) {
@@ -383,19 +522,16 @@ func (n *NativeRuntime) Reconcile(ctx context.Context, host int64, existing []st
 	sort.Strings(ids)
 	for _, id := range ids {
 		e := before[id]
-		switch {
-		case on[id]:
-			if e.Host == 0 {
-				_ = n.Slots.SetHost(id, host)
-			}
-			continue
-		case e.Host == 0:
-			n.logf("native: workspace %s (slot %d) is not on this host's list; it may belong to another clux account on this Mac, so it is left as is", id, e.Slot)
-			continue
-		case e.Host != host:
+		if on[id] {
 			continue
 		}
-		if cur, ok := n.Slots.Lookup(id); !ok || cur != e.Slot {
+		if e.Owner != ident {
+			if !e.Owner.Known() {
+				n.logf("native: workspace %s (slot %d) is not on this host's list; it may belong to another clux account on this Mac, so it is left as is", id, e.Slot)
+			}
+			continue
+		}
+		if cur, ok := n.Slots.Entry(id); !ok || cur.Slot != e.Slot || cur.Owner != ident {
 			continue // deleted (or reassigned) since the snapshot
 		}
 		n.logf("native: workspace %s was deleted while this computer was away; wiping its slot %d", id, e.Slot)
@@ -415,11 +551,11 @@ func (n *NativeRuntime) Status(ctx context.Context, frame map[string]any) (map[s
 	if err != nil {
 		return nil, err
 	}
-	slot, ok := n.Slots.Lookup(id)
-	if !ok {
+	e, ok := n.Slots.Entry(id)
+	if !ok || !n.mine(e) {
 		return map[string]any{"running": false}, nil
 	}
-	st, err := n.Supervisor(slot).Call(ctx, supervisor.Request{Op: supervisor.OpStatus})
+	st, err := n.Supervisor(e.Slot).Call(ctx, supervisor.Request{Op: supervisor.OpStatus})
 	if err != nil {
 		return nil, err
 	}

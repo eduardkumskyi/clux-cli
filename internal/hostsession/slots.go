@@ -5,9 +5,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 )
 
@@ -18,34 +20,43 @@ import (
 // workspace. The pool itself grows and shrinks (root's slot keeper), so the
 // map only records who holds what; the candidates come from the caller.
 //
-// Each assignment also records the backend host it was made for, so a
-// reconcile against one host's workspace list (NativeRuntime.Reconcile)
-// never touches another account's workspaces on the same Mac. Entries from
-// before that field have host 0 ("unknown") until a reconcile finds them on
-// its host's list.
+// Each assignment also records who it was made for -- the backend (its
+// normalized URL) and the host id there -- because workspace ids are only
+// unique within one backend: after a login to another backend (or as
+// another host), commands and reconciles must never reach the files of a
+// workspace of the same id from before. Entries from before that record
+// ("legacy") are adopted when their backend lists them at registration.
 type SlotMap struct {
 	path string
 
-	mu    sync.Mutex
-	m     map[string]int
-	hosts map[string]int64
+	mu     sync.Mutex
+	m      map[string]int
+	owners map[string]Identity
 }
+
+// Identity names who a workspace id belongs to.
+type Identity struct {
+	Backend string `json:"backend"`
+	Host    int64  `json:"host"`
+}
+
+// Known reports whether the identity is recorded (false: legacy entry).
+func (i Identity) Known() bool { return i.Backend != "" && i.Host > 0 }
 
 // SlotEntry is one assignment.
 type SlotEntry struct {
-	Slot int
-	// Host is the backend host id it was made for (0: unknown, older map).
-	Host int64
+	Slot  int
+	Owner Identity
 }
 
 type slotMapFile struct {
-	Workspaces map[string]int   `json:"workspaces"`
-	Hosts      map[string]int64 `json:"hosts,omitempty"`
+	Workspaces map[string]int      `json:"workspaces"`
+	Owners     map[string]Identity `json:"owners,omitempty"`
 }
 
 // LoadSlotMap reads the assignments (a missing file is an empty map).
 func LoadSlotMap(path string) (*SlotMap, error) {
-	s := &SlotMap{path: path, m: map[string]int{}, hosts: map[string]int64{}}
+	s := &SlotMap{path: path, m: map[string]int{}, owners: map[string]Identity{}}
 	b, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
@@ -58,8 +69,8 @@ func LoadSlotMap(path string) (*SlotMap, error) {
 		for id, n := range f.Workspaces {
 			if n >= 1 {
 				s.m[id] = n
-				if h := f.Hosts[id]; h > 0 {
-					s.hosts[id] = h
+				if o := f.Owners[id]; o.Known() {
+					s.owners[id] = o
 				}
 			}
 		}
@@ -89,27 +100,35 @@ func (s *SlotMap) Lookup(id string) (int, bool) {
 	return n, ok
 }
 
+// Entry returns id's assignment with its owner.
+func (s *SlotMap) Entry(id string) (SlotEntry, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.m[id]
+	return SlotEntry{Slot: n, Owner: s.owners[id]}, ok
+}
+
 // Snapshot copies every assignment.
 func (s *SlotMap) Snapshot() map[string]SlotEntry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make(map[string]SlotEntry, len(s.m))
 	for id, n := range s.m {
-		out[id] = SlotEntry{Slot: n, Host: s.hosts[id]}
+		out[id] = SlotEntry{Slot: n, Owner: s.owners[id]}
 	}
 	return out
 }
 
-// Assign returns id's slot. On first use it takes the lowest of
-// candidates that nobody holds and that usable accepts (the slot's
-// supervisor answers, holds no other workspace's files, root reports it
-// wiped). ok is false when no candidate is free: the caller grows the pool.
-// host is the backend host the workspace belongs to (0 if unknown).
-func (s *SlotMap) Assign(id string, host int64, candidates []int, usable func(slot int) bool) (slot int, ok bool, err error) {
+// Assign gives id (owned by owner) the lowest of candidates that nobody
+// holds and that usable accepts (the slot's supervisor answers, holds no
+// other workspace's files, root reports it wiped). ok is false when no
+// candidate is free: the caller grows the pool. An id that already has a
+// slot is the caller's to check (Entry); Assign refuses it.
+func (s *SlotMap) Assign(id string, owner Identity, candidates []int, usable func(slot int) bool) (slot int, ok bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if n, ok := s.m[id]; ok {
-		return n, true, nil
+		return 0, false, fmt.Errorf("workspace %s already holds slot %d", id, n)
 	}
 	sorted := append([]int(nil), candidates...)
 	sort.Ints(sorted)
@@ -119,12 +138,12 @@ func (s *SlotMap) Assign(id string, host int64, candidates []int, usable func(sl
 			continue
 		}
 		s.m[id] = n
-		if host > 0 {
-			s.hosts[id] = host
+		if owner.Known() {
+			s.owners[id] = owner
 		}
 		if err := s.saveLocked(); err != nil {
 			delete(s.m, id)
-			delete(s.hosts, id)
+			delete(s.owners, id)
 			return 0, false, err
 		}
 		return n, true, nil
@@ -132,14 +151,14 @@ func (s *SlotMap) Assign(id string, host int64, candidates []int, usable func(sl
 	return 0, false, nil
 }
 
-// SetHost records the backend host an assignment belongs to.
-func (s *SlotMap) SetHost(id string, host int64) error {
+// SetOwner records who an assignment belongs to.
+func (s *SlotMap) SetOwner(id string, owner Identity) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.m[id]; !ok || host <= 0 || s.hosts[id] == host {
+	if _, ok := s.m[id]; !ok || !owner.Known() || s.owners[id] == owner {
 		return nil
 	}
-	s.hosts[id] = host
+	s.owners[id] = owner
 	return s.saveLocked()
 }
 
@@ -151,7 +170,7 @@ func (s *SlotMap) Release(id string) error {
 		return nil
 	}
 	delete(s.m, id)
-	delete(s.hosts, id)
+	delete(s.owners, id)
 	return s.saveLocked()
 }
 
@@ -168,8 +187,8 @@ func (s *SlotMap) saveLocked() error {
 		return nil
 	}
 	f := slotMapFile{Workspaces: s.m}
-	if len(s.hosts) > 0 {
-		f.Hosts = s.hosts
+	if len(s.owners) > 0 {
+		f.Owners = s.owners
 	}
 	b, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
@@ -189,4 +208,22 @@ func (s *SlotMap) saveLocked() error {
 		return err
 	}
 	return nil
+}
+
+// NormalizeBackend is the form a backend URL is recorded in: scheme and
+// host lowercased, default ports and trailing slashes dropped, so the same
+// backend always compares equal.
+func NormalizeBackend(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return strings.TrimRight(strings.ToLower(strings.TrimSpace(raw)), "/")
+	}
+	scheme, host := strings.ToLower(u.Scheme), strings.ToLower(u.Host)
+	switch {
+	case scheme == "https" && strings.HasSuffix(host, ":443"):
+		host = strings.TrimSuffix(host, ":443")
+	case scheme == "http" && strings.HasSuffix(host, ":80"):
+		host = strings.TrimSuffix(host, ":80")
+	}
+	return scheme + "://" + host + strings.TrimRight(u.EscapedPath(), "/")
 }

@@ -165,6 +165,8 @@ func (k *keeper) dispatch(ctx context.Context, req KeeperRequest) KeeperResponse
 		return k.addSlot(ctx)
 	case KeeperOpRemoveSlot:
 		return k.removeSlot(ctx, req.Slot)
+	case KeeperOpPool:
+		return k.poolInfo()
 	}
 	s, mu, wiping, ok := k.slot(req.Slot)
 	if !ok {

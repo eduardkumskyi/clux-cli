@@ -14,7 +14,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -336,22 +335,23 @@ type nativeHost struct {
 	cfg     *native.Config
 	proxy   *egress.Proxy
 	runtime *hostsession.NativeRuntime
-	// hostID is the backend host id of the current registration.
-	hostID atomic.Int64
 }
 
-// registered runs after each registration: assignments of workspaces the
-// backend no longer has (deleted while this computer was away) are wiped,
-// in the background. before is the assignment snapshot taken before the
+// registered runs after each registration, before the session handles any
+// command: it records who this agent is now (backend + host id; slot
+// assignments of another backend or host are never used), adopts listed
+// assignments from before that was recorded, and wipes in the background
+// the slots of workspaces the backend no longer has (deleted while this
+// computer was away). before is the assignment snapshot taken before the
 // register frame went out, so a workspace started after registering is
 // never mistaken for a deleted one. existing == nil: the backend sent no
 // list (older backend), nothing is wiped.
-func (nh *nativeHost) registered(ctx context.Context, hostID int64, existing []string, before map[string]hostsession.SlotEntry) {
-	nh.hostID.Store(hostID)
+func (nh *nativeHost) registered(ctx context.Context, backend string, hostID int64, existing []string, before map[string]hostsession.SlotEntry) {
+	nh.runtime.Registered(hostsession.Identity{Backend: hostsession.NormalizeBackend(backend), Host: hostID}, existing, before)
 	if existing == nil {
 		return
 	}
-	go nh.runtime.Reconcile(ctx, hostID, existing, before)
+	go nh.runtime.Reconcile(ctx, existing, before)
 }
 
 // setupNative starts the egress proxy when native mode is installed for
@@ -402,7 +402,6 @@ func setupNative(ctx context.Context, creds *config.Credentials, stateDir string
 		Installer:  newSidecarInstaller(native.RuntimeRoot, creds),
 		Egress:     proxy,
 		ProxyPort:  ncfg.ProxyPort,
-		HostID:     nh.hostID.Load,
 		Logf:       log.Printf,
 	}
 	log.Printf("native macOS runtime enabled (%d slot(s) installed, %d native workspace(s); slots are added on demand, up to %d; egress proxy on 127.0.0.1:%d)",

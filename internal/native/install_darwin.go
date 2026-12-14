@@ -4,6 +4,7 @@ package native
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -66,6 +67,10 @@ func Install(opts InstallOptions) error {
 	if err != nil {
 		return err
 	}
+	// Nothing is touched if any slot to remove is held (root's record).
+	if err := checkShrinkable(removed, ReadSlotState); err != nil {
+		return err
+	}
 	nSlots := len(keep)
 
 	// --- the single-user layout (config version 1) --------------------------------
@@ -109,8 +114,24 @@ func Install(opts InstallOptions) error {
 		nSlots, strings.Join(slotUserNames(slots), ", "), MaxSlots, SlotsGroup, slotsGID)
 	step("control group %s (gid %d) = {%s}", CtlGroup, ctlGID, owner.Username)
 
+	// Removed slots go the way the slot keeper removes them: wiped by root
+	// first (unless root already did), then taken off the machine; an
+	// account macOS keeps stays retired (pf keeps blocking its uid).
+	shrunk, err := shrinkSlots(removed, shrinkDeps{
+		state: ReadSlotState,
+		wipe:  func(s Slot) error { return wipeForRemoval(s, func(f string, a ...any) { warn(f, a...) }) },
+		destroy: func(s Slot) (bool, error) {
+			return destroySlotSystem(s, func(f string, a ...any) { warn(f, a...) })
+		},
+	})
+	if err != nil {
+		return err
+	}
 	for _, s := range removed {
-		removeSlot(out, s)
+		if p, err := inTrustedDir(filepath.Join(StateDir, strconv.Itoa(s.N)+".json")); err == nil {
+			_ = os.Remove(p)
+		}
+		fmt.Fprintf(out, "[ OK ] removed slot %d (%s)\n", s.N, s.User)
 	}
 	// Accounts the daemon could not delete when it shrank the pool: an
 	// install usually runs from a terminal that may delete them (Full Disk
@@ -124,6 +145,10 @@ func Install(opts InstallOptions) error {
 			fmt.Fprintf(out, "[ OK ] deleted the account of removed slot %d (%s)\n", s.N, s.User)
 			continue
 		}
+		retired = append(retired, s)
+	}
+	for _, s := range shrunk {
+		warn("could not delete the account of removed slot %d (%s): it stays hidden, passwordless and blocked by pf; re-run this from a terminal with Full Disk Access to delete it", s.N, s.User)
 		retired = append(retired, s)
 	}
 
@@ -523,27 +548,22 @@ func slotWorkspaces(s Slot) []string {
 	return strings.Fields(b.String())
 }
 
-// removeSlot takes a slot out of the pool (shrinking): daemon, processes,
-// files, socket dir and, when macOS allows, the account.
-func removeSlot(out io.Writer, s Slot) {
-	stopSlot(s.N, s.UID)
-	if p, err := inTrustedDir(filepath.Join(LaunchDaemonsDir, SupervisorLabel(s.N)+".plist")); err == nil {
-		_ = os.Remove(p)
+// wipeForRemoval has root wipe slot s now (in this process, against the
+// installed config), like the slot keeper does before a slot is reused.
+func wipeForRemoval(s Slot, logf func(string, ...any)) error {
+	cfg, err := LoadConfig()
+	if err != nil {
+		return err
 	}
-	for _, p := range []string{SlotHome(s.N), SlotSocketDir(s.N)} {
-		if err := removeQuarantined(p); err != nil {
-			fmt.Fprintf(out, "[WARN] removing %s: %v\n", p, err)
-		}
+	k, err := newKeeper(cfg, logf)
+	if err != nil {
+		return err
 	}
-	if p, err := inTrustedDir(SupervisorLog(s.N)); err == nil {
-		_ = os.Remove(p)
+	r := k.dispatch(context.Background(), KeeperRequest{Op: KeeperOpWipe, Slot: s.N})
+	if !r.OK {
+		return errors.New(r.Error)
 	}
-	for _, rec := range []string{"/Users/" + s.User, "/Groups/" + s.User} {
-		if err := dsDelete(rec); err != nil {
-			fmt.Fprintf(out, "[WARN] could not delete %s (%v); it is hidden and nothing runs as it\n", rec, err)
-		}
-	}
-	fmt.Fprintf(out, "[ OK ] removed slot %d (%s)\n", s.N, s.User)
+	return nil
 }
 
 // stopSlot stops slot n's supervisor, removes what its user scheduled

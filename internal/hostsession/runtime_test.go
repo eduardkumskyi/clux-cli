@@ -238,10 +238,10 @@ func TestNativeRuntimeDeleteAndErrors(t *testing.T) {
 	p.SetPolicy("12", egress.Policy{})
 	kp := &fakeKeeper{}
 	n := &NativeRuntime{Supervisor: one(sup), Pool: kp.pool(3), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: p, ProxyPort: 47821}
-	if _, ok, err := n.Slots.Assign("12", 0, []int{1, 2}, nil); err != nil || !ok {
+	if _, ok, err := n.Slots.Assign("12", Identity{}, []int{1, 2}, nil); err != nil || !ok {
 		t.Fatal(err)
 	}
-	if _, ok, err := n.Slots.Assign("13", 0, []int{1, 2}, nil); err != nil || !ok {
+	if _, ok, err := n.Slots.Assign("13", Identity{}, []int{1, 2}, nil); err != nil || !ok {
 		t.Fatal(err)
 	}
 	res, err := n.Delete(context.Background(), decode(t, `{"runtime":"native_macos","workspace_id":12}`))
@@ -299,9 +299,9 @@ func TestNativeRuntimeDeleteAndErrors(t *testing.T) {
 func TestNativeRuntimeReleasesSlotsRootAlreadyWiped(t *testing.T) {
 	kp := &fakeKeeper{}
 	n := &NativeRuntime{Supervisor: one(&fakeSupervisor{}), Pool: kp.pool(3), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821}
-	n.Slots.Assign("618", 0, []int{1}, nil)
-	n.Slots.Assign("622", 0, []int{3}, nil)
-	n.Slots.Assign("700", 0, []int{2}, nil)
+	n.Slots.Assign("618", Identity{}, []int{1}, nil)
+	n.Slots.Assign("622", Identity{}, []int{3}, nil)
+	n.Slots.Assign("700", Identity{}, []int{2}, nil)
 	kp.set(native.SlotState{Slot: 3, Known: true, ClaimedBy: "622"})
 	kp.set(native.SlotState{Slot: 2, Known: true}) // dirty: a wipe is due
 	// Slot 1: wiped, unheld (state default). The wipe call itself fails.
@@ -320,8 +320,8 @@ func TestNativeRuntimeReleasesSlotsRootAlreadyWiped(t *testing.T) {
 
 	// ReleaseStale: only the assignment root reports wiped and unheld goes.
 	m := testSlots(t)
-	m.Assign("618", 0, []int{1}, nil)
-	m.Assign("622", 0, []int{3}, nil)
+	m.Assign("618", Identity{}, []int{1}, nil)
+	m.Assign("622", Identity{}, []int{3}, nil)
 	kp.set(native.SlotState{Slot: 1, Known: true, Clean: true})
 	n2 := &NativeRuntime{Supervisor: one(&fakeSupervisor{}), Pool: kp.pool(3), Slots: m, Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821}
 	kp.log = nil
@@ -346,8 +346,8 @@ func TestNativeRuntimeGrowsThePool(t *testing.T) {
 	n := &NativeRuntime{
 		Supervisor: func(i int) SupervisorCaller { return sups[i] },
 		Pool:       kp.pool(1), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821,
-		HostID: func() int64 { return 317 },
 	}
+	n.Registered(prod317, []string{}, nil)
 	start := func(id string) error {
 		f := decode(t, nativeStart)
 		f["workspace_id"] = id
@@ -366,8 +366,8 @@ func TestNativeRuntimeGrowsThePool(t *testing.T) {
 	if got := strings.Join(kp.log, ","); got != "claim 1 12,add 2,claim 2 13" {
 		t.Fatalf("keeper calls %v", got)
 	}
-	if e := n.Slots.Snapshot()["13"]; e.Host != 317 {
-		t.Fatalf("assignment host %d", e.Host)
+	if e := n.Slots.Snapshot()["13"]; e.Owner != prod317 {
+		t.Fatalf("assignment owner %+v", e.Owner)
 	}
 	kp.addErr = fmt.Errorf("%w (unknown op)", native.ErrKeeperOpUnsupported)
 	err := start("14")
@@ -380,60 +380,221 @@ func TestNativeRuntimeGrowsThePool(t *testing.T) {
 	}
 }
 
+var (
+	prod317  = Identity{Backend: "https://api.clux.space", Host: 317}
+	prod400  = Identity{Backend: "https://api.clux.space", Host: 400}
+	other317 = Identity{Backend: "https://staging.example.test", Host: 317}
+)
+
 // Deletes that happened while the Mac was off: the backend's list at
-// registration decides. Only assignments made for this host and missing
-// from the list are wiped; another host's (account's) and unknown-host
-// ones are left alone; no list means no wipe at all.
+// registration decides. Only assignments recorded for this very backend and
+// host and missing from the list are wiped; another host's or backend's
+// (even with the same host id) and unknown ones are left alone; no list
+// means no wipe at all.
 func TestNativeRuntimeReconcile(t *testing.T) {
 	kp := &fakeKeeper{}
-	n := &NativeRuntime{Supervisor: one(&fakeSupervisor{}), Pool: kp.pool(5), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821}
-	n.Slots.Assign("10", 317, []int{1}, nil) // ours, still exists
-	n.Slots.Assign("11", 317, []int{2}, nil) // ours, deleted while away
-	n.Slots.Assign("12", 400, []int{3}, nil) // another account's host
-	n.Slots.Assign("13", 0, []int{4}, nil)   // older map entry, on the list
-	n.Slots.Assign("14", 0, []int{5}, nil)   // older map entry, not on the list
-	for i, id := range []string{"10", "11", "12", "13", "14"} {
+	n := &NativeRuntime{Supervisor: one(&fakeSupervisor{}), Pool: kp.pool(7), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821}
+	n.Slots.Assign("10", prod317, []int{1}, nil)    // ours, still exists
+	n.Slots.Assign("11", prod317, []int{2}, nil)    // ours, deleted while away
+	n.Slots.Assign("12", prod400, []int{3}, nil)    // another host of this backend
+	n.Slots.Assign("13", Identity{}, []int{4}, nil) // older map entry, on the list
+	n.Slots.Assign("14", Identity{}, []int{5}, nil) // older map entry, not on the list
+	n.Slots.Assign("16", other317, []int{6}, nil)   // same host id, another backend
+	for i, id := range []string{"10", "11", "12", "13", "14", "16"} {
 		kp.set(native.SlotState{Slot: i + 1, Known: true, ClaimedBy: id})
 	}
 	before := n.Slots.Snapshot()
 
-	n.Reconcile(context.Background(), 317, nil, before) // older backend: no list
-	if n.Slots.Held() != 5 || len(kp.log) != 0 {
+	n.Registered(prod317, nil, before) // older backend: no list
+	n.Reconcile(context.Background(), nil, before)
+	if n.Slots.Held() != 6 || len(kp.log) != 0 {
 		t.Fatalf("no list must change nothing: held %d, calls %v", n.Slots.Held(), kp.log)
 	}
-	n.Reconcile(context.Background(), 317, []string{"10", "13"}, before)
+	list := []string{"10", "13"}
+	n.Registered(prod317, list, before)
+	n.Reconcile(context.Background(), list, before)
 	if _, ok := n.Slots.Lookup("11"); ok {
 		t.Fatal("deleted workspace's slot kept")
 	}
-	for _, id := range []string{"10", "12", "13", "14"} {
+	for _, id := range []string{"10", "12", "13", "14", "16"} {
 		if _, ok := n.Slots.Lookup(id); !ok {
 			t.Fatalf("workspace %s lost its slot", id)
 		}
 	}
-	if e := n.Slots.Snapshot()["13"]; e.Host != 317 {
+	if e := n.Slots.Snapshot()["13"]; e.Owner != prod317 {
 		t.Fatal("an older entry on the list must be adopted by this host")
 	}
-	if got := strings.Join(kp.log, ","); got != "wipe 2 11,remove 2" {
+	if e := n.Slots.Snapshot()["14"]; e.Owner.Known() {
+		t.Fatal("an older entry not on the list must stay unowned")
+	}
+	// Then the idle slots go back to root (7 was never used).
+	if got := strings.Join(kp.log, ","); got != "wipe 2 11,remove 7,remove 2" {
 		t.Fatalf("keeper calls %v", got)
 	}
 	// An assignment made after the snapshot is never touched.
 	kp.log = nil
-	n.Slots.Assign("15", 317, []int{2}, nil)
-	kp.set(native.SlotState{Slot: 2, Known: true, ClaimedBy: "15"})
-	n.Reconcile(context.Background(), 317, []string{"10", "13"}, before)
+	kp.slots = append(kp.slots, 7)
+	n.Slots.Assign("15", prod317, []int{7}, nil)
+	kp.set(native.SlotState{Slot: 7, Known: true, ClaimedBy: "15"})
+	n.Reconcile(context.Background(), list, before)
 	if _, ok := n.Slots.Lookup("15"); !ok || strings.Contains(strings.Join(kp.log, ","), "wipe") {
 		t.Fatalf("new assignment touched: %v", kp.log)
+	}
+}
+
+// Workspace ids are only unique within one backend: after a login to
+// another backend (or as another host), commands for a colliding id never
+// reach the files of the earlier workspace of that id.
+func TestNativeRuntimeRefusesOtherOwnersAssignments(t *testing.T) {
+	kp := &fakeKeeper{}
+	sup := &fakeSupervisor{}
+	n := &NativeRuntime{Supervisor: one(sup), Pool: kp.pool(3), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821}
+	n.Slots.Assign("12", prod317, []int{1}, nil)
+	n.Slots.Assign("14", Identity{}, []int{2}, nil)
+	kp.set(native.SlotState{Slot: 1, Known: true, ClaimedBy: "12"})
+	kp.set(native.SlotState{Slot: 2, Known: true, ClaimedBy: "14"})
+	n.Registered(other317, []string{"12"}, n.Slots.Snapshot())
+
+	f := decode(t, nativeStart) // workspace 12
+	if _, err := n.Start(context.Background(), f); err == nil || !strings.Contains(err.Error(), "belongs to another clux backend") {
+		t.Fatalf("start of a colliding id: %v", err)
+	}
+	if err := n.Stop(context.Background(), decode(t, `{"workspace_id":12}`)); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := n.Status(context.Background(), decode(t, `{"workspace_id":12}`)); err != nil || st["running"] != false {
+		t.Fatalf("status %v %v", st, err)
+	}
+	if res, err := n.Delete(context.Background(), decode(t, `{"workspace_id":12}`)); err != nil || res["freed_storage_gb"] != 0 {
+		t.Fatalf("delete %v %v", res, err)
+	}
+	// A legacy entry is not this registration's when a list came and it
+	// was not on it.
+	if _, err := n.Delete(context.Background(), decode(t, `{"workspace_id":14}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := n.Slots.Lookup("14"); !ok {
+		t.Fatal("legacy entry wiped by another backend's delete")
+	}
+	for _, r := range sup.reqs {
+		t.Fatalf("supervisor reached: %+v", r)
+	}
+	if strings.Contains(strings.Join(kp.log, ","), "wipe") {
+		t.Fatalf("keeper wiped: %v", kp.log)
+	}
+	if e, _ := n.Slots.Entry("12"); e.Owner != prod317 {
+		t.Fatal("owner changed")
+	}
+	// No list (older backend): legacy entries are used as before.
+	n.Registered(prod317, nil, nil)
+	if err := n.Stop(context.Background(), decode(t, `{"workspace_id":14}`)); err != nil || len(sup.reqs) != 1 {
+		t.Fatalf("legacy stop with an older backend: %v %d", err, len(sup.reqs))
+	}
+}
+
+// Finding: an assignment whose slot root has removed wedged its workspace
+// ("no slot N" on every start). Starts drop it and assign another; the
+// startup sweep drops it too.
+func TestNativeRuntimeRecoversRemovedSlots(t *testing.T) {
+	kp := &fakeKeeper{}
+	n := &NativeRuntime{Supervisor: one(&fakeSupervisor{}), Pool: kp.pool(2), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821}
+	n.Registered(prod317, []string{}, nil)
+	n.Slots.Assign("12", prod317, []int{5}, nil) // slot 5 is not in the pool
+	f := decode(t, nativeStart)
+	if _, err := n.Start(context.Background(), f); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := n.Slots.Lookup("12"); s != 1 {
+		t.Fatalf("12 -> slot %d, want a slot of the pool", s)
+	}
+	// Removed between the pool read and the claim.
+	kp.claimGone = map[int]bool{2: true}
+	n.Slots.Release("12")
+	n.Slots.Assign("13", prod317, []int{1}, nil)
+	kp.set(native.SlotState{Slot: 1, Known: true, ClaimedBy: "13"})
+	n.Slots.Assign("12", prod317, []int{2}, nil)
+	if _, err := n.Start(context.Background(), f); err != nil {
+		t.Fatalf("start after the claim found no slot: %v", err)
+	}
+	if !strings.Contains(strings.Join(kp.log, ","), "claim 2 12,add 2,claim 2 12") {
+		t.Fatalf("removed slot not replaced: %v", kp.log)
+	}
+	// Startup sweep.
+	m := testSlots(t)
+	m.Assign("20", prod317, []int{9}, nil)
+	n2 := &NativeRuntime{Supervisor: one(&fakeSupervisor{}), Pool: kp.pool(2), Slots: m, Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821}
+	n2.ReleaseStale(context.Background())
+	if _, ok := m.Lookup("20"); ok {
+		t.Fatal("assignment of a removed slot kept")
+	}
+}
+
+// The backend's pending-delete flush (after registering) sends deletes the
+// host may already have handled (a reconcile, an earlier delete whose answer
+// was lost): those must answer ok, not fail and be retried 10 times.
+func TestNativeDeleteIsIdempotent(t *testing.T) {
+	kp := &fakeKeeper{}
+	n := &NativeRuntime{Supervisor: one(&fakeSupervisor{}), Pool: kp.pool(2), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821}
+	n.Registered(prod317, []string{}, nil)
+	n.Slots.Assign("11", prod317, []int{2}, nil)
+	kp.set(native.SlotState{Slot: 2, Known: true, ClaimedBy: "11"})
+	n.Reconcile(context.Background(), []string{}, n.Slots.Snapshot())
+	h := New(context.Background(), nil, NewResults(), Options{Runtimes: map[string]Runtime{RuntimeNativeMacOS: n}})
+	for i := 0; i < 2; i++ {
+		res, err := h.dispatch(context.Background(), "workspace.delete", decode(t, `{"runtime":"native_macos","workspace_id":11}`))
+		if err != nil || res["freed_storage_gb"] != 0 {
+			t.Fatalf("delete #%d of an already wiped workspace: %v %v", i+1, res, err)
+		}
+	}
+}
+
+// Capacity: up to MaxSlots when root's daemon grows the pool, else the
+// installed slots nobody holds.
+func TestNativeRuntimeFreeCapacity(t *testing.T) {
+	kp := &fakeKeeper{}
+	n := &NativeRuntime{Supervisor: one(&fakeSupervisor{}), Pool: kp.pool(3), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821}
+	n.Slots.Assign("12", prod317, []int{1}, nil)
+	kp.poolErr = fmt.Errorf("%w (no slot 0)", native.ErrKeeperOpUnsupported)
+	n.ProbePool(context.Background())
+	if got := n.FreeCapacity(); got != 2 {
+		t.Fatalf("old daemon: free %d, want 2", got)
+	}
+	kp.poolErr = nil
+	n.ProbePool(context.Background())
+	if got := n.FreeCapacity(); got != native.MaxSlots-1 {
+		t.Fatalf("elastic: free %d", got)
 	}
 }
 
 // fakeKeeper models root's slot keeper: slots are wiped and free unless
 // states says otherwise.
 type fakeKeeper struct {
-	states  map[int]native.SlotState
-	wipeErr error
-	addErr  error
-	log     []string
-	slots   []int
+	states    map[int]native.SlotState
+	wipeErr   error
+	addErr    error
+	poolErr   error
+	log       []string
+	slots     []int
+	claimGone map[int]bool // Claim answers "no such slot" (removed meanwhile)
+}
+
+func (f *fakeKeeper) inPool(n int) bool {
+	if f.slots == nil {
+		return true
+	}
+	for _, s := range f.slots {
+		if s == n {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *fakeKeeper) Pool(context.Context) (native.PoolInfo, error) {
+	if f.poolErr != nil {
+		return native.PoolInfo{}, f.poolErr
+	}
+	return native.PoolInfo{Slots: len(f.slots), Max: native.MaxSlots}, nil
 }
 
 // pool sets the installed slots to 1..n and returns NativeRuntime.Pool.
@@ -490,11 +651,24 @@ func (f *fakeKeeper) set(st native.SlotState) {
 }
 
 func (f *fakeKeeper) State(_ context.Context, n int) (native.SlotState, error) {
+	if !f.inPool(n) {
+		return native.SlotState{}, fmt.Errorf("%w: slot %d", native.ErrNoSuchSlot, n)
+	}
 	return f.state(n), nil
 }
 
 func (f *fakeKeeper) Claim(_ context.Context, n int, id string) error {
 	f.log = append(f.log, fmt.Sprintf("claim %d %s", n, id))
+	if f.claimGone[n] || !f.inPool(n) {
+		delete(f.claimGone, n)
+		for i, s := range f.slots {
+			if s == n {
+				f.slots = append(f.slots[:i], f.slots[i+1:]...)
+				break
+			}
+		}
+		return fmt.Errorf("%w: slot %d", native.ErrNoSuchSlot, n)
+	}
 	st := f.state(n)
 	switch {
 	case st.ClaimedBy == id:

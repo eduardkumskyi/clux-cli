@@ -1,6 +1,8 @@
 package native
 
 import (
+	"errors"
+	"fmt"
 	"reflect"
 	"runtime"
 	"strings"
@@ -118,5 +120,55 @@ func TestPlanSlots(t *testing.T) {
 	held[1] = []string{"700"}
 	if _, _, err := planSlots(prev, 1, ws); err == nil || !strings.Contains(err.Error(), "622") {
 		t.Fatalf("shrink below the held slots: %v", err)
+	}
+}
+
+// Finding: `clux native install --slots <fewer>` dropped a slot whose
+// account macOS would not delete from the config (and so from pf and the
+// setuid sweep), and removed slots without root wiping them first. Now a
+// held slot stops the install before anything is touched, an unwiped slot
+// is wiped first, and an account macOS keeps comes back as retired.
+func TestShrinkSlots(t *testing.T) {
+	removed := []Slot{{3, "_clux3", 433, 433}, {4, "_clux4", 434, 434}}
+	states := map[int]SlotState{
+		3: {Slot: 3, Known: true, Clean: true}, // wiped, free
+		4: {Slot: 4, Known: true},              // dirty: wipe first
+	}
+	var calls []string
+	d := shrinkDeps{
+		state: func(n int) (SlotState, error) { return states[n], nil },
+		wipe: func(s Slot) error {
+			calls = append(calls, fmt.Sprintf("wipe %d", s.N))
+			return nil
+		},
+		destroy: func(s Slot) (bool, error) {
+			calls = append(calls, fmt.Sprintf("destroy %d", s.N))
+			return s.N == 4, nil // macOS keeps _clux4
+		},
+	}
+	retired, err := shrinkSlots(removed, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(calls, ","); got != "destroy 3,wipe 4,destroy 4" {
+		t.Fatalf("calls %s", got)
+	}
+	if len(retired) != 1 || retired[0].N != 4 {
+		t.Fatalf("retired %+v", retired)
+	}
+
+	calls = nil
+	states[4] = SlotState{Slot: 4, Known: true, ClaimedBy: "622"}
+	if _, err := shrinkSlots(removed, d); err == nil || !strings.Contains(err.Error(), "622") {
+		t.Fatalf("held slot: %v", err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("touched slots although one is held: %v", calls)
+	}
+
+	states[4] = SlotState{Slot: 4}
+	d.wipe = func(Slot) error { return errors.New("processes keep coming back") }
+	if _, err := shrinkSlots(removed[1:], d); err == nil {
+		t.Fatal("removed a slot root could not wipe")
 	}
 }

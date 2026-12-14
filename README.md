@@ -277,7 +277,13 @@ What `install` sets up:
   caught up at the next `clux host start`: the backend sends the list of
   this host's native workspaces at registration, and slots of workspaces
   not on it are wiped and removed (only slots this host assigned; a slot of
-  another clux account on the same Mac is never touched). Root never writes
+  another clux account on the same Mac is never touched). Each slot
+  assignment records the backend URL and host id it was made for:
+  after a login to another backend (or as another host), a workspace of
+  the same id never reaches the earlier workspace's files. Downgrading the
+  native daemons below this version once the pool has gaps or retired
+  accounts makes the older daemon reject `native.json`; re-run
+  `sudo clux native install` with the older clux to rewrite it. Root never writes
   inside a slot's home: it only creates the home itself, the slot's
   supervisor fills it.
 - **A pf firewall anchor** (`com.apple/clux`, root LaunchDaemon

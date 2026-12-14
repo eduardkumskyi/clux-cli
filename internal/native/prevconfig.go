@@ -93,6 +93,57 @@ func planSlots(prev prevConfig, want int, workspaces func(Slot) []string) (keep 
 	return keep, removed, nil
 }
 
+// checkShrinkable refuses removing a slot root records as held.
+func checkShrinkable(removed []Slot, state func(n int) (SlotState, error)) error {
+	for _, s := range removed {
+		st, err := state(s.N)
+		if err != nil {
+			return fmt.Errorf("slot %d: reading root's record: %w", s.N, err)
+		}
+		if st.ClaimedBy != "" {
+			return fmt.Errorf("slot %d (%s) is held by workspace %s: delete it first, or keep more slots", s.N, s.User, st.ClaimedBy)
+		}
+	}
+	return nil
+}
+
+// shrinkDeps is the system side of shrinkSlots.
+type shrinkDeps struct {
+	state   func(n int) (SlotState, error)
+	wipe    func(s Slot) error
+	destroy func(s Slot) (retired bool, err error)
+}
+
+// shrinkSlots takes removed slots off the machine: a slot root has not
+// wiped since its last workspace (or ever) is wiped first -- the wipe
+// strips setuid/setgid files and shared temp files of its uid, which must
+// not outlive the account -- then destroyed. Returns the slots whose
+// account macOS kept (they must stay covered by pf, as Retired).
+func shrinkSlots(removed []Slot, d shrinkDeps) (retired []Slot, err error) {
+	if err := checkShrinkable(removed, d.state); err != nil {
+		return nil, err
+	}
+	for _, s := range removed {
+		st, err := d.state(s.N)
+		if err != nil {
+			return retired, fmt.Errorf("slot %d: reading root's record: %w", s.N, err)
+		}
+		if !st.Removable() {
+			if err := d.wipe(s); err != nil {
+				return retired, fmt.Errorf("wiping slot %d before removing it: %w", s.N, err)
+			}
+		}
+		kept, err := d.destroy(s)
+		if err != nil {
+			return retired, fmt.Errorf("removing slot %d: %w (re-run to retry)", s.N, err)
+		}
+		if kept {
+			retired = append(retired, s)
+		}
+	}
+	return retired, nil
+}
+
 // launchdOverride reads `launchctl print-disabled` output for label:
 // "enabled", "disabled" or "" (no override).
 func launchdOverride(out, label string) string {

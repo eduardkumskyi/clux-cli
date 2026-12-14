@@ -84,7 +84,9 @@ func (c *Capabilities) Collect(ctx context.Context) map[string]any {
 	xc, rts := c.xcodeInfo(ctx, now())
 	// The pool grows on demand (the slot keeper adds a slot when a new
 	// workspace finds none free), so the capacity is MaxSlots, and "free"
-	// is how many more native workspaces may exist.
+	// (FreeSlots, from the host agent) is how many more native workspaces
+	// may exist -- for an older daemon that can't grow the pool, the
+	// installed slots nobody holds.
 	total := MaxSlots
 	free := total
 	if c.FreeSlots != nil {

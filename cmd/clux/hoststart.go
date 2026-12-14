@@ -264,8 +264,9 @@ func runHostStart(args []string) error {
 		h.opts.Runtimes = map[string]hostsession.Runtime{hostsession.RuntimeNativeMacOS: nh.runtime}
 		h.opts.Egress = nh.proxy
 		// Capacity, not idle slots: root adds a slot whenever a new
-		// workspace needs one, up to native.MaxSlots.
-		h.caps.FreeSlots = func() int { return max(native.MaxSlots-nh.runtime.Slots.Held(), 0) }
+		// workspace needs one, up to native.MaxSlots (an older daemon that
+		// can't: the installed slots nobody holds).
+		h.caps.FreeSlots = nh.runtime.FreeCapacity
 		h.native = nh
 	}
 	go h.dispatch(ctx, netwatch.Watch(ctx, netwatch.Options{}))
@@ -533,7 +534,7 @@ func (h *hostLoop) session(ctx context.Context) (lived time.Duration, immediate 
 		return 0, false, err
 	}
 	if h.native != nil {
-		h.native.registered(ctx, sess.HostID, sess.NativeWorkspaces, nativeBefore)
+		h.native.registered(ctx, backend, sess.HostID, sess.NativeWorkspaces, nativeBefore)
 	}
 	sentCaps := capsKey(caps)
 	registeredAt := time.Now()
