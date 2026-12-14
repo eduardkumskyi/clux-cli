@@ -71,6 +71,12 @@ func (f *fakePoolOps) discardSlot(s Slot) bool {
 }
 
 func (f *fakePoolOps) commit(prev, next *Config) error {
+	// Like the real commit: a config root would refuse to write is a bug in
+	// the change, not something the fake may paper over.
+	if err := next.Validate(); err != nil {
+		f.add("invalid commit: " + err.Error())
+		return err
+	}
 	var ns, rs []string
 	for _, s := range next.Slots {
 		ns = append(ns, fmt.Sprint(s.N))
@@ -457,5 +463,53 @@ func TestReconfigureWaitIsBounded(t *testing.T) {
 	go func() { r := <-answered; r.done <- nil }()
 	if err := g(&Config{}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Regression (v0.10.0 on a real Mac): an install made before the elastic pool
+// has a dense version-2 config. Removing an idle slot from its middle leaves a
+// gap, which needs version 3; the change was validated at version 2 and every
+// removal failed ("config version 2 can't hold slot gaps ..."), leaving the
+// wiped slots marked Removing for good.
+func TestKeeperRemovesSlotsFromAVersion2Pool(t *testing.T) {
+	var slots []Slot
+	for n := 1; n <= 4; n++ {
+		slots = append(slots, Slot{N: n, User: SlotUser(n), UID: 440 + n, GID: 440 + n})
+	}
+	tk, ops := newPoolKeeper(t, slots...)
+	if v := tk.k.config().Version; v != minConfigVersion {
+		t.Fatalf("a dense pool starts at version %d", v)
+	}
+	ctx := context.Background()
+	for n := 1; n <= 4; n++ {
+		if _, err := tk.client.Wipe(ctx, n, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tk.client.Claim(ctx, 3, "622"); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{4, 2, 1} {
+		if err := tk.client.RemoveSlot(ctx, n); err != nil {
+			t.Fatalf("removing slot %d: %v (calls: %s)", n, err, ops.calls())
+		}
+	}
+	cfg := tk.k.config()
+	if len(cfg.Slots) != 1 || cfg.Slots[0].N != 3 || cfg.Version != configVersion {
+		t.Fatalf("pool after removals: version %d, slots %+v", cfg.Version, cfg.Slots)
+	}
+	// Growing fills the lowest gap first; {1,3} still has one (version 3),
+	// {1,2,3} is dense again and is written as version 2.
+	if _, err := tk.client.AddSlot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if cfg := tk.k.config(); cfg.Version != configVersion || len(cfg.Slots) != 2 {
+		t.Fatalf("pool after regrowing once: version %d, slots %+v", cfg.Version, cfg.Slots)
+	}
+	if _, err := tk.client.AddSlot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if cfg := tk.k.config(); cfg.Version != minConfigVersion || len(cfg.Slots) != 3 {
+		t.Fatalf("pool after regrowing twice: version %d, slots %+v", cfg.Version, cfg.Slots)
 	}
 }

@@ -18,9 +18,13 @@ func skipOnWindows(t *testing.T) {
 	}
 }
 
+// poolConfig is a config at the version an install writes for it: a dense
+// pool is version 2, like every install made before the elastic pool.
 func poolConfig(slots, retired []Slot) Config {
-	return Config{Version: configVersion, OwnerUID: 501, Slots: slots, Retired: retired, SlotsGID: 470, CtlGID: 471,
+	c := Config{OwnerUID: 501, Slots: slots, Retired: retired, SlotsGID: 470, CtlGID: 471,
 		ProxyPort: DefaultProxyPort, BinaryPath: "/usr/local/libexec/clux-native/clux"}
+	c.Version = c.FormatVersion()
+	return c
 }
 
 // The pool grows and shrinks at run time, so slot numbers may have gaps;
@@ -319,5 +323,31 @@ func TestPFStatusUncovers(t *testing.T) {
 		if st.Uncovers(431, now) {
 			t.Errorf("%s on an unreadable time counted", name)
 		}
+	}
+}
+
+// WithSlot/WithoutSlot carry the format version their result needs, so a
+// change made to a version-2 config validates.
+func TestConfigChangesCarryTheirFormatVersion(t *testing.T) {
+	skipOnWindows(t)
+	c := poolConfig([]Slot{{1, "_clux1", 431, 431}, {2, "_clux2", 432, 432}, {3, "_clux3", 433, 433}}, nil)
+	if c.Version != minConfigVersion {
+		t.Fatalf("dense pool at version %d", c.Version)
+	}
+	gap := c.WithoutSlot(2, false)
+	if gap.Version != configVersion || gap.Validate() != nil {
+		t.Fatalf("gap: version %d, %v", gap.Version, gap.Validate())
+	}
+	retired := c.WithoutSlot(3, true)
+	if retired.Version != configVersion || retired.Validate() != nil {
+		t.Fatalf("retired: version %d, %v", retired.Version, retired.Validate())
+	}
+	tail := c.WithoutSlot(3, false)
+	if tail.Version != minConfigVersion || tail.Validate() != nil {
+		t.Fatalf("dense tail removal: version %d, %v", tail.Version, tail.Validate())
+	}
+	back := gap.WithSlot(Slot{2, "_clux2", 432, 432})
+	if back.Version != minConfigVersion || back.Validate() != nil {
+		t.Fatalf("refilled: version %d, %v", back.Version, back.Validate())
 	}
 }

@@ -252,6 +252,7 @@ func (k *keeper) retire(cfg *Config, s Slot) {
 	}
 	next := cfg.WithoutSlot(0, false)
 	next.Retired = append(append([]Slot(nil), cfg.Retired...), s)
+	next.Version = next.FormatVersion()
 	if err := k.poolOps.commit(cfg, next); err != nil {
 		k.logf("slot keeper: the account %s (uid %d) could not be deleted nor recorded as retired: %v; it has no home, no daemon and no password", s.User, s.UID, err)
 		return
@@ -319,6 +320,9 @@ func (o *systemPoolOps) discardSlot(s Slot) bool {
 }
 
 func (o *systemPoolOps) commit(prev, next *Config) error {
+	// Written at the lowest version that can describe it (gaps or retired
+	// accounts need 3), whatever version prev was loaded at.
+	next.Version = next.FormatVersion()
 	if err := next.Validate(); err != nil {
 		return err
 	}
