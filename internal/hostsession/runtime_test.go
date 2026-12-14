@@ -625,17 +625,24 @@ func TestNativeDeleteIsIdempotent(t *testing.T) {
 // installed slots nobody holds.
 func TestNativeRuntimeFreeCapacity(t *testing.T) {
 	kp := &fakeKeeper{}
-	n := &NativeRuntime{Supervisor: one(&fakeSupervisor{}), Pool: kp.pool(3), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821}
+	clock := time.Now()
+	n := &NativeRuntime{Supervisor: one(&fakeSupervisor{}), Pool: kp.pool(3), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821,
+		Now: func() time.Time { return clock }}
 	n.Slots.Assign("12", prod317, []int{1}, nil)
 	kp.poolErr = fmt.Errorf("%w (no slot 0)", native.ErrKeeperOpUnsupported)
 	n.ProbePool(context.Background())
 	if got := n.FreeCapacity(); got != 2 {
 		t.Fatalf("old daemon: free %d, want 2", got)
 	}
+	// Finding: probed only once at start, a keeper that came up later (or
+	// was updated) was never noticed. It is asked again, rate-limited.
 	kp.poolErr = nil
-	n.ProbePool(context.Background())
+	if got := n.FreeCapacity(); got != 2 {
+		t.Fatalf("re-probed within the rate limit: free %d", got)
+	}
+	clock = clock.Add(probeEvery)
 	if got := n.FreeCapacity(); got != native.MaxSlots-1 {
-		t.Fatalf("elastic: free %d", got)
+		t.Fatalf("elastic after a re-probe: free %d", got)
 	}
 }
 

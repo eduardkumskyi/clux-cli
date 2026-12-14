@@ -19,18 +19,58 @@ type prevConfig struct {
 	Retired   []Slot `json:"retired_slots"`
 }
 
-func readPrevConfig(path string) prevConfig {
+// readPrevConfig reads the installed config for install. A missing file is
+// a fresh install (zero prevConfig, nil). Version 1 (the single-user
+// layout) is migrated (no slots). Any other file that can't be read whole
+// is an error: planning from it would treat live slots as orphans.
+func readPrevConfig(path string) (prevConfig, error) {
 	var p prevConfig
-	if b, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(b, &p)
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return p, nil
 	}
-	p.Slots, p.Retired = nil, nil
-	if p.Version >= minConfigVersion {
-		if c, err := loadConfig(path); err == nil {
-			p.Slots, p.Retired = c.Slots, c.Retired
+	if err != nil {
+		return p, fmt.Errorf("reading %s: %w", path, err)
+	}
+	if err := json.Unmarshal(b, &p); err != nil {
+		return prevConfig{}, fmt.Errorf("%s is not valid JSON (%v); restore it (or move it aside to set up from scratch -- existing slots holding workspaces are then kept)", path, err)
+	}
+	switch {
+	case p.Version == 1:
+		p.Slots, p.Retired = nil, nil
+		return p, nil
+	case p.Version > configVersion:
+		return prevConfig{}, fmt.Errorf("%s has format version %d, written by a newer clux; install with that clux (or newer)", path, p.Version)
+	case p.Version < minConfigVersion:
+		return prevConfig{}, fmt.Errorf("%s has no known format version (%d); restore it (or move it aside to set up from scratch)", path, p.Version)
+	}
+	c, err := loadConfig(path)
+	if err != nil {
+		return prevConfig{}, fmt.Errorf("%s can't be used (%v); restore it (or move it aside to set up from scratch)", path, err)
+	}
+	p.Slots, p.Retired = c.Slots, c.Retired
+	return p, nil
+}
+
+// classifyOrphans splits slot accounts no config names into those to keep
+// in the pool (adopt: root records a holder, the home holds workspaces, or
+// either can't be told -- never destroy what might be a workspace) and
+// those that are empty and may be wiped and removed (drop).
+func classifyOrphans(orphans []int, state func(n int) (SlotState, error), hasWorkspaces func(n int) (bool, error)) (adopt, drop []int) {
+	for _, n := range orphans {
+		st, err := state(n)
+		if err != nil || st.ClaimedBy != "" || st.Busy {
+			adopt = append(adopt, n)
+			continue
 		}
+		data, err := hasWorkspaces(n)
+		if err != nil || data {
+			adopt = append(adopt, n)
+			continue
+		}
+		drop = append(drop, n)
 	}
-	return p
+	return adopt, drop
 }
 
 // planSlots decides which slot numbers an install keeps and which it

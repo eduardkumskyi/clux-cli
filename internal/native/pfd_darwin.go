@@ -58,26 +58,13 @@ func RunPFD(ctx context.Context, opts PFDOptions) error {
 	if err != nil {
 		return fmt.Errorf("slot keeper: %w", err)
 	}
-	k.healGhosts()
+	// Under the native config lock: a running `clux native install` (which
+	// started this daemon) holds it until every slot's LaunchDaemon exists.
+	go k.healGhostsWhenUnlocked(ConfigDir)
 	// Pool changes (keeperpool_darwin.go) reach the loop below, which owns
 	// the pf state; the keeper waits until pf covers the new uid set.
 	reconf := make(chan pfReconfig)
-	k.reconfigure = func(next *Config) error {
-		done := make(chan error, 1)
-		select {
-		case reconf <- pfReconfig{cfg: next, done: done}:
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(reconfigureTimeout):
-			return errors.New("the pf daemon did not take the new slot set")
-		}
-		select {
-		case err := <-done:
-			return err
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
+	k.reconfigure = pfReconfigurer(ctx, reconf, reconfigureTimeout, reconfigureWait)
 	var restart <-chan struct{} // closed when an update wants this process replaced
 	if opts.SlotStatus != nil {
 		k.updater = newDaemonUpdater(opts.Version, opts.SlotStatus, logf)
@@ -136,6 +123,31 @@ func RunPFD(ctx context.Context, opts PFDOptions) error {
 		if tick%verifyEvery == 0 {
 			d.verify()
 			d.writeStatus()
+		}
+	}
+}
+
+// pfReconfigurer is the keeper's reconfigure: it hands next to the pf loop
+// (giving up after send) and waits for its answer (giving up after wait,
+// so a hung pfctl can't hold the pool lock forever; the commit then rolls
+// back).
+func pfReconfigurer(ctx context.Context, reconf chan<- pfReconfig, send, wait time.Duration) func(*Config) error {
+	return func(next *Config) error {
+		done := make(chan error, 1)
+		select {
+		case reconf <- pfReconfig{cfg: next, done: done}:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(send):
+			return errors.New("the pf daemon did not take the new slot set")
+		}
+		select {
+		case err := <-done:
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+			return errors.New("the pf daemon did not finish loading the new slot set in time")
 		}
 	}
 }

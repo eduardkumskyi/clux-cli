@@ -390,3 +390,54 @@ func TestConfigWritesWaitForTheInstallLock(t *testing.T) {
 		t.Fatalf("%+v %v", c, err)
 	}
 }
+
+// Finding: a fresh install started the pf daemon before writing the slots'
+// LaunchDaemons, and the daemon's start-up check marked those slots as
+// interrupted adds (never claimable). The check now waits for the native
+// config lock, which install holds until every plist is written.
+func TestGhostHealWaitsForTheInstallLock(t *testing.T) {
+	tk, _ := newPoolKeeper(t)
+	d := shortTempDir(t)
+	written := atomic.Bool{}
+	tk.k.cfgMu.Lock()
+	tk.k.hasDaemon = func(int) bool { return written.Load() }
+	tk.k.cfgMu.Unlock()
+	unlock, err := lockNativeConfig(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		tk.k.healGhostsWhenUnlocked(d)
+		close(done)
+	}()
+	time.Sleep(200 * time.Millisecond)
+	written.Store(true) // install writes the plists, then releases the lock
+	unlock()
+	<-done
+	for _, n := range []int{1, 2} {
+		if st, _ := tk.client.State(context.Background(), n); st.Removing {
+			t.Fatalf("slot %d marked as an interrupted add during install", n)
+		}
+	}
+}
+
+// Finding: a hung pfctl kept the keeper waiting (holding the pool lock)
+// forever. The wait is bounded; the commit then rolls back.
+func TestReconfigureWaitIsBounded(t *testing.T) {
+	reconf := make(chan pfReconfig, 1)
+	f := pfReconfigurer(context.Background(), reconf, time.Second, 100*time.Millisecond)
+	start := time.Now()
+	if err := f(&Config{}); err == nil {
+		t.Fatal("no answer from the pf loop reported as success")
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("wait not bounded")
+	}
+	answered := make(chan pfReconfig, 1)
+	g := pfReconfigurer(context.Background(), answered, time.Second, time.Second)
+	go func() { r := <-answered; r.done <- nil }()
+	if err := g(&Config{}); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -119,6 +119,7 @@ func testServerWith(t *testing.T, ownerUID int, mut func(*Options)) (*Server, st
 		ShutdownSimulators: func(context.Context) error { return nil },
 		KillSlot:           func() int { return 0 },
 		PFCheck:            func() error { return nil },
+		PFUncovered:        func() bool { return false },
 	}
 	if mut != nil {
 		mut(&opts)
@@ -374,5 +375,43 @@ func TestStartRefusedWithoutRootClaim(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(s.workspacesDir(), "41")); !os.IsNotExist(err) {
 		t.Fatal("workspace dir created although the start was refused")
+	}
+}
+
+// Finding: an older installer run after an elastic-pool install rewrites
+// pf without the higher (or retired) slot uids, while supervisors keep
+// their agents running -- unconfined. A supervisor now stops its running
+// workspaces once pf is in force without its uid.
+func TestRunningWorkspacesStopWhenPFStopsCoveringTheSlot(t *testing.T) {
+	var uncovered atomic.Bool
+	s, rt := testServerWith(t, os.Getuid(), func(o *Options) {
+		o.PFUncovered = uncovered.Load
+		o.PFWatchEvery = 50 * time.Millisecond
+	})
+	c := &Client{Socket: s.opts.Socket}
+	ctx := context.Background()
+	if _, err := c.Call(ctx, Request{Op: OpStart, WorkspaceID: "77", HMACSecret: "s",
+		ProxyURL: "http://ws-77:pw@127.0.0.1:47821", Runtime: fakeRuntime(t, rt)}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if st, _ := c.Call(ctx, Request{Op: OpStatus}); len(st.Workspaces) != 1 || !st.Workspaces[0].Running {
+		t.Fatalf("not running while covered: %+v", st)
+	}
+	uncovered.Store(true)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		st, _ := c.Call(ctx, Request{Op: OpStatus})
+		running := false
+		for _, w := range st.Workspaces {
+			running = running || w.Running
+		}
+		if !running {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("still running although pf no longer covers the slot: %+v", st)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

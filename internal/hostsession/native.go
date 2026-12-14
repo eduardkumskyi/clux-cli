@@ -76,6 +76,8 @@ type NativeRuntime struct {
 	Now func() time.Time
 	// elastic: root's daemon grows the pool (answers KeeperOpPool).
 	elastic atomic.Bool
+	// probedAt (unix nanos): the last ProbePool.
+	probedAt atomic.Int64
 }
 
 func (n *NativeRuntime) logf(format string, args ...any) {
@@ -143,8 +145,17 @@ func (n *NativeRuntime) mine(e SlotEntry) bool {
 // FreeCapacity is how many more native workspaces may exist: up to
 // native.MaxSlots when root's daemon grows the pool, else the installed
 // slots nobody holds.
+//
+// While the daemon is not known to grow the pool (the keeper may not have
+// been up when the agent started), it is asked again, at most every
+// probeEvery.
 func (n *NativeRuntime) FreeCapacity() int {
 	held := n.Slots.Used()
+	if !n.elastic.Load() && n.now().UnixNano()-n.probedAt.Load() >= int64(probeEvery) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		n.ProbePool(ctx)
+		cancel()
+	}
 	if n.elastic.Load() {
 		return max(native.MaxSlots-len(held), 0)
 	}
@@ -161,11 +172,15 @@ func (n *NativeRuntime) FreeCapacity() int {
 	return free
 }
 
+// probeEvery rate-limits FreeCapacity's re-probes.
+const probeEvery = 30 * time.Second
+
 // ProbePool asks root's daemon whether it grows the pool.
 func (n *NativeRuntime) ProbePool(ctx context.Context) {
 	if n.Keeper == nil {
 		return
 	}
+	n.probedAt.Store(n.now().UnixNano())
 	_, err := n.Keeper.Pool(ctx)
 	n.elastic.Store(err == nil)
 }

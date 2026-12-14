@@ -1,8 +1,10 @@
 package native
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
 	"runtime"
 	"strings"
@@ -220,5 +222,69 @@ func TestOrphanSlots(t *testing.T) {
 		if _, ok := supervisorPlistNumber(bad); ok {
 			t.Errorf("%s accepted", bad)
 		}
+	}
+}
+
+// Finding: a native.json that failed to load (corrupt, newer format) read
+// as "no slots", and install then destroyed every slot account -- live
+// workspaces included. Install now stops unless the file is missing.
+func TestReadPrevConfigRefusesWhatItCantRead(t *testing.T) {
+	skipOnWindows(t)
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := dir + "/" + name
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	if p, err := readPrevConfig(dir + "/missing.json"); err != nil || p.Version != 0 {
+		t.Fatalf("missing file is a fresh install: %+v %v", p, err)
+	}
+	for name, body := range map[string]string{
+		"corrupt.json":   `{"version": 3, "slots": [`,
+		"newer.json":     `{"version": 4, "owner_uid": 501}`,
+		"invalid.json":   `{"version": 3, "owner_uid": 501, "slots": [{"n": 1, "user": "root", "uid": 0, "gid": 0}]}`,
+		"noversion.json": `{"owner_uid": 501}`,
+	} {
+		if _, err := readPrevConfig(write(name, body)); err == nil {
+			t.Errorf("%s read as installable", name)
+		}
+	}
+	good := poolConfig([]Slot{{1, "_clux1", 431, 431}, {3, "_clux3", 433, 433}}, nil)
+	good.Version = good.FormatVersion()
+	b, _ := json.Marshal(good)
+	if p, err := readPrevConfig(write("good.json", string(b))); err != nil || len(p.Slots) != 2 {
+		t.Fatalf("good config: %+v %v", p, err)
+	}
+}
+
+// Slot accounts no config names are kept in the pool when root records a
+// holder or their home holds workspaces (or either can't be told); only
+// empty, unheld ones may be wiped and removed.
+func TestClassifyOrphans(t *testing.T) {
+	states := map[int]SlotState{
+		4: {Slot: 4, Known: true, ClaimedBy: "622"},
+		5: {Slot: 5},
+		6: {Slot: 6, Known: true, Clean: true},
+		7: {Slot: 7},
+		9: {Slot: 9},
+	}
+	data := map[int]bool{5: true}
+	adopt, drop := classifyOrphans([]int{4, 5, 6, 7, 8, 9},
+		func(n int) (SlotState, error) {
+			if n == 8 {
+				return SlotState{}, errors.New("unreadable record")
+			}
+			return states[n], nil
+		},
+		func(n int) (bool, error) {
+			if n == 9 {
+				return false, errors.New("permission denied")
+			}
+			return data[n], nil
+		})
+	if !reflect.DeepEqual(adopt, []int{4, 5, 8, 9}) || !reflect.DeepEqual(drop, []int{6, 7}) {
+		t.Fatalf("adopt %v drop %v", adopt, drop)
 	}
 }

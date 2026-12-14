@@ -65,13 +65,21 @@ type poolOps interface {
 // startSlot) and that nobody holds can never start; it is marked Removing,
 // so the owner's next shrink takes it out of the pool and its uid stops
 // counting against the cap.
+//
+// The caller holds the pool lock (and, in the daemon, the native config
+// lock: an install writes every plist before it releases it).
 func (k *keeper) healGhosts() {
 	for _, s := range k.config().Slots {
 		if k.hasDaemon(s.N) {
 			continue
 		}
+		_, mu, _, ok := k.slot(s.N)
+		if !ok || !mu.TryLock() {
+			continue
+		}
 		st, err := k.load(s.N)
 		if err != nil || st.ClaimedBy != "" || st.Removing {
+			mu.Unlock()
 			continue
 		}
 		st.Known, st.Clean, st.Removing = true, false, true
@@ -79,7 +87,22 @@ func (k *keeper) healGhosts() {
 		if err := k.save(st); err == nil {
 			k.logf("slot keeper: slot %d (%s) has no LaunchDaemon (interrupted add); marked for removal", s.N, s.User)
 		}
+		mu.Unlock()
 	}
+}
+
+// healGhostsWhenUnlocked is healGhosts with the pool lock and then the
+// native config lock in dir held (pool changes take them in that order).
+func (k *keeper) healGhostsWhenUnlocked(dir string) {
+	k.pool.Lock()
+	defer k.pool.Unlock()
+	unlock, err := lockNativeConfig(dir)
+	if err != nil {
+		k.logf("slot keeper: %v; not checking for interrupted adds", err)
+		return
+	}
+	defer unlock()
+	k.healGhosts()
 }
 
 func supervisorPlistExists(n int) bool {
@@ -430,6 +453,10 @@ func lockNativeConfig(dir string) (func(), error) {
 // reconfigureTimeout bounds how long a pool change waits for the pf daemon
 // to load the new uid set.
 const reconfigureTimeout = 30 * time.Second
+
+// reconfigureWait bounds how long a pool change waits for the pf daemon to
+// finish loading the new uid set.
+const reconfigureWait = 60 * time.Second
 
 // configFileMu serializes read-modify-write of native.json inside the pf
 // daemon (pool changes and self-updates both rewrite it).

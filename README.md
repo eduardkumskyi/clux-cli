@@ -291,7 +291,15 @@ What `install` sets up:
   re-run `sudo clux native install` with the older clux to rewrite it.
   `sudo clux native install` stops the pf daemon (the slot keeper) for its
   duration and holds the native config lock, so it never reshapes the pool
-  while slots are claimed, added or removed. Root never writes
+  while slots are claimed, added or removed; an interrupt (Ctrl-C) is
+  reported and the install finishes. It refuses to run on a `native.json`
+  it can't read (move it aside to set up from scratch: slot accounts whose
+  homes hold workspaces are then kept in the pool, never wiped).
+  An older clux's installer rewrites pf without slots it doesn't know
+  (numbers with gaps, retired accounts); every supervisor checks every few
+  seconds that pf still covers its uid and stops its running workspaces if
+  not, so nothing runs unconfined -- re-run the newer installer to bring
+  them back. Root never writes
   inside a slot's home: it only creates the home itself, the slot's
   supervisor fills it.
 - **A pf firewall anchor** (`com.apple/clux`, root LaunchDaemon
