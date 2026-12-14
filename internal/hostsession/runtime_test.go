@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/eduardkumskyi/clux-cli/internal/egress"
 	"github.com/eduardkumskyi/clux-cli/internal/native"
@@ -388,18 +389,22 @@ var (
 
 // Deletes that happened while the Mac was off: the backend's list at
 // registration decides. Only assignments recorded for this very backend and
-// host and missing from the list are wiped; another host's or backend's
-// (even with the same host id) and unknown ones are left alone; no list
-// means no wipe at all.
+// host and missing from the list are wiped -- and only when a registration
+// at least PendingWipeDelay after the first miss still misses them and the
+// workspace is not running; another host's or backend's (even with the same
+// host id) and not yet adopted ones are left alone; no list means no wipe.
 func TestNativeRuntimeReconcile(t *testing.T) {
 	kp := &fakeKeeper{}
-	n := &NativeRuntime{Supervisor: one(&fakeSupervisor{}), Pool: kp.pool(7), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821}
-	n.Slots.Assign("10", prod317, []int{1}, nil)    // ours, still exists
-	n.Slots.Assign("11", prod317, []int{2}, nil)    // ours, deleted while away
-	n.Slots.Assign("12", prod400, []int{3}, nil)    // another host of this backend
-	n.Slots.Assign("13", Identity{}, []int{4}, nil) // older map entry, on the list
-	n.Slots.Assign("14", Identity{}, []int{5}, nil) // older map entry, not on the list
-	n.Slots.Assign("16", other317, []int{6}, nil)   // same host id, another backend
+	clock := time.Date(2026, 12, 14, 22, 0, 0, 0, time.UTC)
+	n := &NativeRuntime{Supervisor: one(&fakeSupervisor{}), Pool: kp.pool(7), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821,
+		Now: func() time.Time { return clock }}
+	stamped := Identity{Backend: prod317.Backend}
+	n.Slots.Assign("10", prod317, []int{1}, nil)  // ours, still exists
+	n.Slots.Assign("11", prod317, []int{2}, nil)  // ours, deleted while away
+	n.Slots.Assign("12", prod400, []int{3}, nil)  // another host of this backend
+	n.Slots.Assign("13", stamped, []int{4}, nil)  // older entry, on the list
+	n.Slots.Assign("14", stamped, []int{5}, nil)  // older entry, not on the list
+	n.Slots.Assign("16", other317, []int{6}, nil) // same host id, another backend
 	for i, id := range []string{"10", "11", "12", "13", "14", "16"} {
 		kp.set(native.SlotState{Slot: i + 1, Known: true, ClaimedBy: id})
 	}
@@ -411,8 +416,25 @@ func TestNativeRuntimeReconcile(t *testing.T) {
 		t.Fatalf("no list must change nothing: held %d, calls %v", n.Slots.Held(), kp.log)
 	}
 	list := []string{"10", "13"}
-	n.Registered(prod317, list, before)
-	n.Reconcile(context.Background(), list, before)
+	reconcile := func() {
+		before := n.Slots.Snapshot()
+		n.Registered(prod317, list, before)
+		n.Reconcile(context.Background(), list, before)
+	}
+	reconcile()
+	if _, ok := n.Slots.Lookup("11"); !ok || strings.Contains(strings.Join(kp.log, ","), "wipe") {
+		t.Fatalf("the first miss must not wipe: %v", kp.log)
+	}
+	if _, ok := n.Slots.MissingSince("11"); !ok {
+		t.Fatal("first miss not recorded")
+	}
+	clock = clock.Add(PendingWipeDelay - time.Minute)
+	reconcile()
+	if strings.Contains(strings.Join(kp.log, ","), "wipe") {
+		t.Fatalf("wiped before the delay: %v", kp.log)
+	}
+	clock = clock.Add(2 * time.Minute)
+	reconcile()
 	if _, ok := n.Slots.Lookup("11"); ok {
 		t.Fatal("deleted workspace's slot kept")
 	}
@@ -424,11 +446,11 @@ func TestNativeRuntimeReconcile(t *testing.T) {
 	if e := n.Slots.Snapshot()["13"]; e.Owner != prod317 {
 		t.Fatal("an older entry on the list must be adopted by this host")
 	}
-	if e := n.Slots.Snapshot()["14"]; e.Owner.Known() {
-		t.Fatal("an older entry not on the list must stay unowned")
+	if e := n.Slots.Snapshot()["14"]; e.Owner != stamped {
+		t.Fatal("an older entry not on the list must stay unadopted")
 	}
-	// Then the idle slots go back to root (7 was never used).
-	if got := strings.Join(kp.log, ","); got != "wipe 2 11,remove 7,remove 2" {
+	// Idle slots go back to root (7, never used, at the first reconcile).
+	if got := strings.Join(kp.log, ","); got != "remove 7,wipe 2 11,remove 2" {
 		t.Fatalf("keeper calls %v", got)
 	}
 	// An assignment made after the snapshot is never touched.
@@ -442,39 +464,83 @@ func TestNativeRuntimeReconcile(t *testing.T) {
 	}
 }
 
+// A workspace that is back on the list loses its pending wipe; one that
+// still runs is never wiped; one root already wiped is released at once.
+func TestNativeRuntimeReconcileSafetyNet(t *testing.T) {
+	kp := &fakeKeeper{}
+	clock := time.Date(2026, 12, 14, 22, 0, 0, 0, time.UTC)
+	sups := map[int]*fakeSupervisor{1: {}, 2: {}, 3: {}}
+	n := &NativeRuntime{Supervisor: func(i int) SupervisorCaller { return sups[i] }, Pool: kp.pool(3), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821,
+		Now: func() time.Time { return clock }}
+	n.Slots.Assign("5", prod317, []int{1}, nil)  // its supervisor reports 5 running
+	n.Slots.Assign("20", prod317, []int{2}, nil) // briefly missing, then back
+	n.Slots.Assign("30", prod317, []int{3}, nil) // root already wiped it
+	kp.set(native.SlotState{Slot: 1, Known: true, ClaimedBy: "5"})
+	kp.set(native.SlotState{Slot: 2, Known: true, ClaimedBy: "20"})
+	reg := func(list []string) {
+		before := n.Slots.Snapshot()
+		n.Registered(prod317, list, before)
+		n.Reconcile(context.Background(), list, before)
+	}
+	reg([]string{})
+	if _, ok := n.Slots.Lookup("30"); ok {
+		t.Fatal("an assignment of a slot root already wiped must go at once")
+	}
+	reg([]string{"20"})
+	if _, ok := n.Slots.MissingSince("20"); ok {
+		t.Fatal("back on the list: pending wipe kept")
+	}
+	clock = clock.Add(time.Hour)
+	reg([]string{"20"})
+	if _, ok := n.Slots.Lookup("5"); !ok {
+		t.Fatal("a running workspace was wiped")
+	}
+	if strings.Contains(strings.Join(kp.log, ","), "wipe") {
+		t.Fatalf("wiped: %v", kp.log)
+	}
+}
+
 // Workspace ids are only unique within one backend: after a login to
 // another backend (or as another host), commands for a colliding id never
-// reach the files of the earlier workspace of that id.
+// reach the files of the earlier workspace of that id. Older assignments
+// are stamped with the backend the agent was logged in to and are that
+// backend's only, list or not.
 func TestNativeRuntimeRefusesOtherOwnersAssignments(t *testing.T) {
 	kp := &fakeKeeper{}
 	sup := &fakeSupervisor{}
 	n := &NativeRuntime{Supervisor: one(sup), Pool: kp.pool(3), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821}
 	n.Slots.Assign("12", prod317, []int{1}, nil)
 	n.Slots.Assign("14", Identity{}, []int{2}, nil)
+	if c, err := n.Slots.StampLegacy(prod317.Backend); err != nil || c != 1 {
+		t.Fatalf("stamped %d %v", c, err)
+	}
 	kp.set(native.SlotState{Slot: 1, Known: true, ClaimedBy: "12"})
 	kp.set(native.SlotState{Slot: 2, Known: true, ClaimedBy: "14"})
-	n.Registered(other317, []string{"12"}, n.Slots.Snapshot())
 
-	f := decode(t, nativeStart) // workspace 12
-	if _, err := n.Start(context.Background(), f); err == nil || !strings.Contains(err.Error(), "belongs to another clux backend") {
-		t.Fatalf("start of a colliding id: %v", err)
-	}
-	if err := n.Stop(context.Background(), decode(t, `{"workspace_id":12}`)); err != nil {
-		t.Fatal(err)
-	}
-	if st, err := n.Status(context.Background(), decode(t, `{"workspace_id":12}`)); err != nil || st["running"] != false {
-		t.Fatalf("status %v %v", st, err)
-	}
-	if res, err := n.Delete(context.Background(), decode(t, `{"workspace_id":12}`)); err != nil || res["freed_storage_gb"] != 0 {
-		t.Fatalf("delete %v %v", res, err)
-	}
-	// A legacy entry is not this registration's when a list came and it
-	// was not on it.
-	if _, err := n.Delete(context.Background(), decode(t, `{"workspace_id":14}`)); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := n.Slots.Lookup("14"); !ok {
-		t.Fatal("legacy entry wiped by another backend's delete")
+	for _, list := range [][]string{{"12", "14"}, nil} { // with a list, and an older backend without
+		n.Registered(other317, list, n.Slots.Snapshot())
+		f := decode(t, nativeStart) // workspace 12
+		if _, err := n.Start(context.Background(), f); err == nil || !strings.Contains(err.Error(), "belongs to another clux backend") {
+			t.Fatalf("start of a colliding id: %v", err)
+		}
+		f["workspace_id"] = "14"
+		if _, err := n.Start(context.Background(), f); err == nil {
+			t.Fatal("another backend started a stamped older assignment")
+		}
+		if err := n.Stop(context.Background(), decode(t, `{"workspace_id":12}`)); err != nil {
+			t.Fatal(err)
+		}
+		if st, err := n.Status(context.Background(), decode(t, `{"workspace_id":12}`)); err != nil || st["running"] != false {
+			t.Fatalf("status %v %v", st, err)
+		}
+		for _, id := range []string{"12", "14"} {
+			if res, err := n.Delete(context.Background(), decode(t, `{"workspace_id":`+id+`}`)); err != nil || res["freed_storage_gb"] != 0 {
+				t.Fatalf("delete %s: %v %v", id, res, err)
+			}
+			if _, ok := n.Slots.Lookup(id); !ok {
+				t.Fatalf("workspace %s's slot released by another backend's delete", id)
+			}
+		}
 	}
 	for _, r := range sup.reqs {
 		t.Fatalf("supervisor reached: %+v", r)
@@ -482,13 +548,13 @@ func TestNativeRuntimeRefusesOtherOwnersAssignments(t *testing.T) {
 	if strings.Contains(strings.Join(kp.log, ","), "wipe") {
 		t.Fatalf("keeper wiped: %v", kp.log)
 	}
-	if e, _ := n.Slots.Entry("12"); e.Owner != prod317 {
+	if e, _ := n.Slots.Entry("14"); e.Owner.Backend != prod317.Backend {
 		t.Fatal("owner changed")
 	}
-	// No list (older backend): legacy entries are used as before.
+	// Its own backend (any host, until one adopts it) may use it.
 	n.Registered(prod317, nil, nil)
 	if err := n.Stop(context.Background(), decode(t, `{"workspace_id":14}`)); err != nil || len(sup.reqs) != 1 {
-		t.Fatalf("legacy stop with an older backend: %v %d", err, len(sup.reqs))
+		t.Fatalf("stamped entry's own backend: %v %d", err, len(sup.reqs))
 	}
 }
 
@@ -535,10 +601,17 @@ func TestNativeRuntimeRecoversRemovedSlots(t *testing.T) {
 func TestNativeDeleteIsIdempotent(t *testing.T) {
 	kp := &fakeKeeper{}
 	n := &NativeRuntime{Supervisor: one(&fakeSupervisor{}), Pool: kp.pool(2), Slots: testSlots(t), Keeper: kp, Installer: &fakeInstaller{}, Egress: egress.New([]byte("k"), ""), ProxyPort: 47821}
+	clock := time.Now()
+	n.Now = func() time.Time { return clock }
 	n.Registered(prod317, []string{}, nil)
 	n.Slots.Assign("11", prod317, []int{2}, nil)
 	kp.set(native.SlotState{Slot: 2, Known: true, ClaimedBy: "11"})
 	n.Reconcile(context.Background(), []string{}, n.Slots.Snapshot())
+	clock = clock.Add(PendingWipeDelay)
+	n.Reconcile(context.Background(), []string{}, n.Slots.Snapshot())
+	if _, ok := n.Slots.Lookup("11"); ok {
+		t.Fatal("not reconciled")
+	}
 	h := New(context.Background(), nil, NewResults(), Options{Runtimes: map[string]Runtime{RuntimeNativeMacOS: n}})
 	for i := 0; i < 2; i++ {
 		res, err := h.dispatch(context.Background(), "workspace.delete", decode(t, `{"runtime":"native_macos","workspace_id":11}`))

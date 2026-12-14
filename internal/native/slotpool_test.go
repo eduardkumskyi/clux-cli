@@ -97,7 +97,7 @@ func TestNextSlotNumberAndCopies(t *testing.T) {
 
 func TestPlanSlots(t *testing.T) {
 	have := []Slot{{1, "_clux1", 431, 431}, {3, "_clux3", 433, 433}, {4, "_clux4", 434, 434}}
-	prev := prevConfig{Version: configVersion, Slots: have}
+	prev := prevConfig{Version: minConfigVersion, Slots: have}
 	held := map[int][]string{3: {"622"}}
 	ws := func(s Slot) []string { return held[s.N] }
 
@@ -170,5 +170,55 @@ func TestShrinkSlots(t *testing.T) {
 	d.wipe = func(Slot) error { return errors.New("processes keep coming back") }
 	if _, err := shrinkSlots(removed[1:], d); err == nil {
 		t.Fatal("removed a slot root could not wipe")
+	}
+}
+
+// Format versions: a dense pool stays version 2 (older daemons keep working),
+// gaps or retired accounts need 3 (older daemons refuse it: fail closed).
+func TestConfigFormatVersion(t *testing.T) {
+	skipOnWindows(t)
+	dense := poolConfig([]Slot{{1, "_clux1", 431, 431}, {2, "_clux2", 432, 432}}, nil)
+	dense.Version = 2
+	if dense.FormatVersion() != 2 || dense.Validate() != nil {
+		t.Fatalf("dense pool: v%d %v", dense.FormatVersion(), dense.Validate())
+	}
+	gap := poolConfig([]Slot{{1, "_clux1", 431, 431}, {3, "_clux3", 433, 433}}, nil)
+	gap.Version = 2
+	if gap.FormatVersion() != 3 || gap.Validate() == nil {
+		t.Fatal("a pool with gaps written as version 2")
+	}
+	gap.Version = 3
+	if err := gap.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	ret := poolConfig([]Slot{{1, "_clux1", 431, 431}}, []Slot{{2, "_clux2", 432, 432}})
+	if ret.FormatVersion() != 3 {
+		t.Fatal("retired accounts need version 3")
+	}
+	ret.Version = 4
+	if ret.Validate() == nil {
+		t.Fatal("unknown version accepted")
+	}
+}
+
+func TestOrphanSlots(t *testing.T) {
+	slots := []Slot{{1, "_clux1", 431, 431}, {3, "_clux3", 433, 433}}
+	retired := []Slot{{2, "_clux2", 432, 432}}
+	got := orphanSlots(slots, retired, []int{1, 3, 4}, map[int]int{1: 431, 2: 432, 3: 433, 5: 435})
+	if !reflect.DeepEqual(got, []int{4, 5}) {
+		t.Fatalf("orphans %v", got)
+	}
+	for name, want := range map[string]int{
+		"space.clux.native.supervisor.4.plist":  4,
+		"space.clux.native.supervisor.12.plist": 12,
+	} {
+		if n, ok := supervisorPlistNumber(name); !ok || n != want {
+			t.Errorf("%s -> %d %v", name, n, ok)
+		}
+	}
+	for _, bad := range []string{"space.clux.native.supervisor.plist", "space.clux.native.supervisor.04.plist", "space.clux.native.pf.plist", "space.clux.native.supervisor.x.plist"} {
+		if _, ok := supervisorPlistNumber(bad); ok {
+			t.Errorf("%s accepted", bad)
+		}
 	}
 }

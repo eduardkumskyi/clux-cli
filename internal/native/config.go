@@ -195,8 +195,28 @@ type Config struct {
 	InstalledAt string `json:"installed_at"`
 }
 
-// configVersion 2 = slot pool (1 was the single shared _clux user).
-const configVersion = 2
+// Config versions: 1 was the single shared _clux user; 2 is the slot pool
+// numbered 1..N; 3 is a pool with gaps or retired accounts (elastic pool).
+// A config is written with the lowest version that can describe it
+// (FormatVersion), so a daemon that predates the elastic pool keeps
+// reading a dense pool and refuses (fails closed on) one it can't.
+const (
+	minConfigVersion = 2
+	configVersion    = 3
+)
+
+// FormatVersion is the version c must be written as.
+func (c *Config) FormatVersion() int {
+	if len(c.Retired) > 0 {
+		return configVersion
+	}
+	for i, s := range c.Slots {
+		if s.N != i+1 {
+			return configVersion
+		}
+	}
+	return minConfigVersion
+}
 
 // LoadConfig reads native.json. os.IsNotExist(err) means "not installed".
 func LoadConfig() (*Config, error) { return loadConfig(ConfigPath) }
@@ -210,7 +230,7 @@ func loadConfig(path string) (*Config, error) {
 	if err := json.Unmarshal(b, &c); err != nil {
 		return nil, fmt.Errorf("parsing %s: %w", path, err)
 	}
-	if c.Version < configVersion {
+	if c.Version < minConfigVersion {
 		return nil, fmt.Errorf("%s is from an older clux (single agent user); re-run `sudo clux native install`", path)
 	}
 	if err := c.Validate(); err != nil {
@@ -222,8 +242,10 @@ func loadConfig(path string) (*Config, error) {
 // Validate rejects a config the daemons must not act on.
 func (c *Config) Validate() error {
 	switch {
-	case c.Version != configVersion:
+	case c.Version < minConfigVersion || c.Version > configVersion:
 		return fmt.Errorf("unsupported config version %d", c.Version)
+	case c.Version < c.FormatVersion():
+		return fmt.Errorf("config version %d can't hold slot gaps or retired accounts (needs %d)", c.Version, c.FormatVersion())
 	case c.OwnerUID <= 0:
 		return fmt.Errorf("invalid owner_uid %d", c.OwnerUID)
 	case len(c.Slots) < 1 || len(c.Slots) > MaxSlots:

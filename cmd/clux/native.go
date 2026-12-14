@@ -404,6 +404,15 @@ func setupNative(ctx context.Context, creds *config.Credentials, stateDir string
 		ProxyPort:  ncfg.ProxyPort,
 		Logf:       log.Printf,
 	}
+	// Assignments from before owners were recorded can only belong to the
+	// backend this agent is logged in to: stamp them, so no other backend
+	// (after a login elsewhere) ever reaches their files.
+	backend, _ := creds.Get()
+	if n, err := slots.StampLegacy(hostsession.NormalizeBackend(backend)); err != nil {
+		log.Printf("native: recording the backend of older slot assignments: %v", err)
+	} else if n > 0 {
+		log.Printf("native: %d older slot assignment(s) recorded as %s's", n, hostsession.NormalizeBackend(backend))
+	}
 	log.Printf("native macOS runtime enabled (%d slot(s) installed, %d native workspace(s); slots are added on demand, up to %d; egress proxy on 127.0.0.1:%d)",
 		len(ncfg.Slots), slots.Held(), native.MaxSlots, ncfg.ProxyPort)
 	// Assignments whose slot root already wiped (a delete interrupted by a

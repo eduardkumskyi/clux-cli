@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -24,7 +25,7 @@ func readPrevConfig(path string) prevConfig {
 		_ = json.Unmarshal(b, &p)
 	}
 	p.Slots, p.Retired = nil, nil
-	if p.Version == configVersion {
+	if p.Version >= minConfigVersion {
 		if c, err := loadConfig(path); err == nil {
 			p.Slots, p.Retired = c.Slots, c.Retired
 		}
@@ -38,7 +39,7 @@ func readPrevConfig(path string) prevConfig {
 // lowest free numbers, or shrinks it by removing the highest-numbered slots
 // that hold no workspace. A first install creates DefaultSlots.
 func planSlots(prev prevConfig, want int, workspaces func(Slot) []string) (keep []int, removed []Slot, err error) {
-	if prev.Version != configVersion || len(prev.Slots) == 0 {
+	if prev.Version < minConfigVersion || len(prev.Slots) == 0 {
 		if want == 0 {
 			want = DefaultSlots
 		}
@@ -142,6 +143,46 @@ func shrinkSlots(removed []Slot, d shrinkDeps) (retired []Slot, err error) {
 		}
 	}
 	return retired, nil
+}
+
+// orphanSlots lists the slot numbers that have a supervisor LaunchDaemon
+// (plists) or an account (accounts: number -> uid) but are neither in slots
+// nor in retired, sorted.
+func orphanSlots(slots, retired []Slot, plists []int, accounts map[int]int) []int {
+	named := map[int]bool{}
+	for _, s := range append(append([]Slot(nil), slots...), retired...) {
+		named[s.N] = true
+	}
+	seen := map[int]bool{}
+	var out []int
+	add := func(n int) {
+		if n >= 1 && n <= MaxSlots && !named[n] && !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	for _, n := range plists {
+		add(n)
+	}
+	for n := range accounts {
+		add(n)
+	}
+	sort.Ints(out)
+	return out
+}
+
+// supervisorPlistNumber reads n from "space.clux.native.supervisor.<n>.plist".
+func supervisorPlistNumber(name string) (int, bool) {
+	rest, ok := strings.CutPrefix(name, SupervisorLabelPrefix+".")
+	if !ok {
+		return 0, false
+	}
+	rest, ok = strings.CutSuffix(rest, ".plist")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.Atoi(rest)
+	return n, err == nil && n >= 1 && strconv.Itoa(n) == rest
 }
 
 // launchdOverride reads `launchctl print-disabled` output for label:

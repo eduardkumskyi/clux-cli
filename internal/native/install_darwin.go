@@ -38,10 +38,41 @@ const OwnerSlotMapFile = ".clux/native-slots.json"
 // failing, so re-running it after an update is also how the daemons get
 // the new binary, and re-running it with another --slots grows or shrinks
 // the pool. An installation of the single-user layout is migrated.
-func Install(opts InstallOptions) error {
+//
+// Install never runs beside the pf daemon's slot keeper: it takes the
+// native config lock (which the daemon's own config writes take too) and
+// stops the pf daemon before reading the installed config, so no slot is
+// claimed, wiped, added or removed while install reshapes the pool; the
+// install starts the daemon again at the end (also after a failure, from
+// the plist that was there).
+func Install(opts InstallOptions) (err error) {
 	if os.Geteuid() != 0 {
 		return fmt.Errorf("`clux native install` must run as root: sudo clux native install")
 	}
+	if err := ensureDirIn(ConfigDir, 0o755, 0, 0); err != nil {
+		return fmt.Errorf("%s: %w", ConfigDir, err)
+	}
+	unlock, err := lockNativeConfig(ConfigDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	pfPlist := filepath.Join(LaunchDaemonsDir, PFLabel+".plist")
+	_, _ = run("/bin/launchctl", "bootout", "system/"+PFLabel)
+	defer func() {
+		if err == nil {
+			return
+		}
+		if loaded, _ := launchdLoaded(PFLabel); !loaded {
+			if _, serr := os.Lstat(pfPlist); serr == nil {
+				_, _ = run("/bin/launchctl", "bootstrap", "system", pfPlist)
+			}
+		}
+	}()
+	return install(opts)
+}
+
+func install(opts InstallOptions) error {
 	out := opts.Out
 	step := func(format string, args ...any) { fmt.Fprintf(out, "[ OK ] "+format+"\n", args...) }
 	warn := func(format string, args ...any) { fmt.Fprintf(out, "[WARN] "+format+"\n", args...) }
@@ -227,12 +258,19 @@ func Install(opts InstallOptions) error {
 			return err
 		}
 	}
+	// Accounts or daemons of slot numbers the new config won't name (a
+	// slot added while an older install ran, an interrupted removal) are
+	// stopped and deleted now; accounts macOS keeps stay retired, so no
+	// uid of the slot range is left outside pf.
+	retired = append(retired, sweepOrphanSlots(slots, retired, func(f string, a ...any) { warn(f, a...) })...)
+
 	cfg := Config{
 		Version: configVersion, OwnerUID: ownerUID, OwnerUser: owner.Username, OwnerHome: owner.HomeDir,
 		Slots: slots, Retired: retired, SlotsGID: slotsGID, CtlGID: ctlGID,
 		ProxyPort: port, BinaryPath: bin, CLIVersion: opts.CLIVersion,
 		InstalledAt: time.Now().UTC().Format(time.RFC3339),
 	}
+	cfg.Version = cfg.FormatVersion()
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -546,6 +584,52 @@ func slotWorkspaces(s Slot) []string {
 		return nil
 	}
 	return strings.Fields(b.String())
+}
+
+// sweepOrphanSlots stops and removes every slot account or supervisor
+// LaunchDaemon of the slot range that slots and retired don't name, and
+// returns those whose account macOS kept (to be retired).
+func sweepOrphanSlots(slots, retired []Slot, logf func(string, ...any)) []Slot {
+	var plists []int
+	if entries, err := os.ReadDir(LaunchDaemonsDir); err == nil {
+		for _, e := range entries {
+			if n, ok := supervisorPlistNumber(e.Name()); ok {
+				plists = append(plists, n)
+			}
+		}
+	}
+	accounts := map[int]int{}
+	for n := 1; n <= MaxSlots; n++ {
+		if uid, ok := dsID("/Users/"+SlotUser(n), "UniqueID"); ok {
+			accounts[n] = uid
+		}
+	}
+	var kept []Slot
+	for _, n := range orphanSlots(slots, retired, plists, accounts) {
+		_, _ = run("/bin/launchctl", "bootout", "system/"+SupervisorLabel(n))
+		if p, err := inTrustedDir(filepath.Join(LaunchDaemonsDir, SupervisorLabel(n)+".plist")); err == nil {
+			_ = os.Remove(p)
+		}
+		uid, ok := accounts[n]
+		if !ok {
+			logf("removed the LaunchDaemon of slot %d, which no config names", n)
+			continue
+		}
+		gid, _ := dsID("/Groups/"+SlotUser(n), "PrimaryGroupID")
+		s := Slot{N: n, User: SlotUser(n), UID: uid, GID: gid}
+		if !inIDRange(uid) || !inIDRange(gid) {
+			logf("account %s has uid %d / gid %d outside the slot range; left alone", s.User, uid, gid)
+			continue
+		}
+		gone, err := destroySlotSystem(s, logf)
+		if err != nil || gone {
+			logf("slot %d (%s), which no config names, is kept as retired (%v)", n, s.User, err)
+			kept = append(kept, s)
+			continue
+		}
+		logf("removed slot %d (%s), which no config named", n, s.User)
+	}
+	return kept
 }
 
 // wipeForRemoval has root wipe slot s now (in this process, against the

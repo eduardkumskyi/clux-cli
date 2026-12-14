@@ -48,6 +48,8 @@ type keeper struct {
 	// reconfigure hands a new slot set to the pf daemon and returns once
 	// pf covers it (set by RunPFD).
 	reconfigure func(*Config) error
+	// hasDaemon: slot n's LaunchDaemon plist exists (test seam).
+	hasDaemon func(n int) bool
 
 	// Test seams.
 	stateDir           string
@@ -71,6 +73,7 @@ func newKeeper(cfg *Config, logf func(string, ...any)) (*keeper, error) {
 	k.resident = slotResident
 	k.prepare = prepareSlot
 	k.poolOps = &systemPoolOps{k: k}
+	k.hasDaemon = supervisorPlistExists
 	for _, s := range cfg.Slots {
 		k.slots[s.N] = &sync.Mutex{}
 		k.wiping[s.N] = &atomic.Bool{}
@@ -83,6 +86,17 @@ func (k *keeper) config() *Config {
 	k.cfgMu.RLock()
 	defer k.cfgMu.RUnlock()
 	return k.cfg
+}
+
+// sameSlot checks, with mu locked, that slot s is still the pool's slot of
+// its number: it may have been removed and added again (another account,
+// another uid, another lock) between the lookup and the lock.
+func (k *keeper) sameSlot(s Slot, mu *sync.Mutex) error {
+	cur, curMu, _, ok := k.slot(s.N)
+	if !ok || curMu != mu || cur != s {
+		return fmt.Errorf("slot %d changed meanwhile (removed or replaced); try again", s.N)
+	}
+	return nil
 }
 
 // slot returns slot n with its lock and wipe flag.
@@ -190,6 +204,9 @@ func (k *keeper) dispatch(ctx context.Context, req KeeperRequest) KeeperResponse
 			return KeeperResponse{Error: fmt.Sprintf("slot %d is busy (being wiped)", s.N)}
 		}
 		defer mu.Unlock()
+		if err := k.sameSlot(s, mu); err != nil {
+			return KeeperResponse{Error: err.Error()}
+		}
 		st, err := k.load(s.N)
 		if err != nil {
 			return KeeperResponse{Error: err.Error()}
@@ -220,6 +237,9 @@ func (k *keeper) dispatch(ctx context.Context, req KeeperRequest) KeeperResponse
 			return KeeperResponse{Error: fmt.Sprintf("slot %d is busy (being wiped)", s.N)}
 		}
 		defer mu.Unlock()
+		if err := k.sameSlot(s, mu); err != nil {
+			return KeeperResponse{Error: err.Error()}
+		}
 		wiping.Store(true)
 		defer wiping.Store(false)
 		st, err := k.load(s.N)

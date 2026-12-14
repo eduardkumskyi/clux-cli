@@ -7,6 +7,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/eduardkumskyi/clux-cli/internal/egress"
 	"github.com/eduardkumskyi/clux-cli/internal/native"
@@ -71,10 +72,8 @@ type NativeRuntime struct {
 	// ident is who this agent is registered as (Registered); assignments
 	// record it and only its own are used.
 	ident atomic.Pointer[Identity]
-	// legacyOK: the backend sent no workspace list at registration (older
-	// backend), so assignments from before identities were recorded are
-	// used as before; with a list, only the listed ones are adopted.
-	legacyOK atomic.Bool
+	// Now is the clock (tests); nil = time.Now.
+	Now func() time.Time
 	// elastic: root's daemon grows the pool (answers KeeperOpPool).
 	elastic atomic.Bool
 }
@@ -83,6 +82,19 @@ func (n *NativeRuntime) logf(format string, args ...any) {
 	if n.Logf != nil {
 		n.Logf(format, args...)
 	}
+}
+
+// PendingWipeDelay: a workspace missing from the backend's list is wiped
+// only if a registration at least this long after the first one that
+// missed it still misses it (a list that is briefly wrong -- a backend bug,
+// a half-restored database -- must not wipe live workspaces).
+const PendingWipeDelay = 10 * time.Minute
+
+func (n *NativeRuntime) now() time.Time {
+	if n.Now != nil {
+		return n.Now()
+	}
+	return time.Now()
 }
 
 func (n *NativeRuntime) identity() Identity {
@@ -94,12 +106,12 @@ func (n *NativeRuntime) identity() Identity {
 
 // Registered records the registration: who this agent is now (backend,
 // host id) and, when the backend sent its list of this host's native
-// workspaces (existing != nil), adopts the assignments from before
-// identities were recorded that are on it (a pre-registration snapshot,
-// before). Call it before the session handles any command.
+// workspaces (existing != nil), adopts the listed assignments of this
+// backend whose host id is not recorded or is an older one of this machine
+// (a pre-registration snapshot, before). Call it before the session handles
+// any command.
 func (n *NativeRuntime) Registered(ident Identity, existing []string, before map[string]SlotEntry) {
 	n.ident.Store(&ident)
-	n.legacyOK.Store(existing == nil)
 	if existing == nil || !ident.Known() {
 		return
 	}
@@ -108,9 +120,7 @@ func (n *NativeRuntime) Registered(ident Identity, existing []string, before map
 		on[id] = true
 	}
 	for id, e := range before {
-		// Listed by this backend for this host: ours, whatever host id an
-		// older registration (same backend) or no record says.
-		if on[id] && (!e.Owner.Known() || e.Owner.Backend == ident.Backend) && e.Owner != ident {
+		if on[id] && e.Owner.Backend == ident.Backend && e.Owner != ident {
 			if err := n.Slots.SetOwner(id, ident); err == nil {
 				n.logf("native: workspace %s (slot %d) is on this host's list; recorded as %s host %d", id, e.Slot, ident.Backend, ident.Host)
 			}
@@ -118,14 +128,16 @@ func (n *NativeRuntime) Registered(ident Identity, existing []string, before map
 	}
 }
 
-// mine reports whether an assignment may be used by this registration.
-// Before any registration (nothing can send commands then) entries from
-// before identities were recorded count as ours, as they always did.
+// mine reports whether an assignment may be used by this registration: it
+// belongs to this backend and to this host (or to no recorded host yet).
+// Before any registration (nothing can send commands then) every entry
+// counts as ours.
 func (n *NativeRuntime) mine(e SlotEntry) bool {
-	if !e.Owner.Known() {
-		return n.ident.Load() == nil || n.legacyOK.Load()
+	p := n.ident.Load()
+	if p == nil {
+		return true
 	}
-	return e.Owner == n.identity()
+	return e.Owner.Backend == p.Backend && (e.Owner.Host == p.Host || e.Owner.Host == 0)
 }
 
 // FreeCapacity is how many more native workspaces may exist: up to
@@ -250,7 +262,7 @@ func (n *NativeRuntime) assignOnce(ctx context.Context, id string) (int, error) 
 			return 0, fmt.Errorf("workspace id %s on this Mac belongs to another clux backend or host (%s host %d), whose files hold slot %d; it can't be started from here", id, e.Owner.Backend, e.Owner.Host, e.Slot)
 		}
 		if containsSlot(pool, e.Slot) {
-			if !e.Owner.Known() {
+			if e.Owner.Host == 0 {
 				_ = n.Slots.SetOwner(id, n.identity())
 			}
 			return e.Slot, nil
@@ -495,13 +507,17 @@ func (n *NativeRuntime) ReleaseStale(ctx context.Context) {
 
 // Reconcile compares the assignments of before (taken before registering)
 // with existing, the backend's list of this host's native workspaces at
-// registration: an assignment recorded for this very backend and host whose
-// workspace is not on the list was deleted while this computer was away
-// (and the delete never reached it), so its slot is wiped and handed back.
-// Assignments of another backend or host, and those from before identities
-// were recorded (Registered adopts the listed ones), are never touched.
-// Then ReleaseStale. existing == nil (an older backend sent no list) does
-// nothing. Call Registered first.
+// registration. An assignment recorded for this very backend and host whose
+// workspace is not on the list was probably deleted while this computer
+// was away (and the delete never reached it). Its slot is released at once
+// if root already wiped it (or no longer has it); otherwise the miss is
+// recorded, and the slot is wiped and handed back only when a registration
+// at least PendingWipeDelay later still misses it and the workspace is not
+// running -- so one wrong list can't wipe live workspaces. A workspace
+// back on the list clears its record. Assignments of another backend or
+// host, and those not yet adopted by a host (Registered), are never
+// touched. Then ReleaseStale. existing == nil (an older backend sent no
+// list) does nothing. Call Registered first.
 func (n *NativeRuntime) Reconcile(ctx context.Context, existing []string, before map[string]SlotEntry) {
 	ident := n.identity()
 	if existing == nil || !ident.Known() {
@@ -520,21 +536,40 @@ func (n *NativeRuntime) Reconcile(ctx context.Context, existing []string, before
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	now := n.now()
 	for _, id := range ids {
 		e := before[id]
 		if on[id] {
+			_ = n.Slots.SetMissing(id, time.Time{})
 			continue
 		}
 		if e.Owner != ident {
-			if !e.Owner.Known() {
-				n.logf("native: workspace %s (slot %d) is not on this host's list; it may belong to another clux account on this Mac, so it is left as is", id, e.Slot)
+			if e.Owner.Host == 0 {
+				n.logf("native: workspace %s (slot %d) is not on this host's list and no host of this backend has claimed it; left as is", id, e.Slot)
 			}
 			continue
 		}
 		if cur, ok := n.Slots.Entry(id); !ok || cur.Slot != e.Slot || cur.Owner != ident {
 			continue // deleted (or reassigned) since the snapshot
 		}
-		n.logf("native: workspace %s was deleted while this computer was away; wiping its slot %d", id, e.Slot)
+		if st, err := n.Keeper.State(ctx, e.Slot); errors.Is(err, native.ErrNoSuchSlot) || err == nil && st.Free() {
+			continue // nothing left to wipe: ReleaseStale below drops it
+		}
+		since, ok := n.Slots.MissingSince(id)
+		if !ok {
+			_ = n.Slots.SetMissing(id, now)
+			n.logf("native: WARNING workspace %s (slot %d) is not on the backend's list of this host's workspaces; its slot will be wiped if a registration at least %s from now still misses it", id, e.Slot, PendingWipeDelay)
+			continue
+		}
+		if waited := now.Sub(since); waited < PendingWipeDelay {
+			n.logf("native: workspace %s (slot %d) still missing from the backend's list (for %s); wiping after %s", id, e.Slot, waited.Round(time.Second), PendingWipeDelay)
+			continue
+		}
+		if n.running(ctx, id, e.Slot) {
+			n.logf("native: WARNING workspace %s (slot %d) is missing from the backend's list but still running; not wiped", id, e.Slot)
+			continue
+		}
+		n.logf("native: workspace %s was deleted while this computer was away (missing from the backend's list since %s); wiping its slot %d", id, since.Format(time.RFC3339), e.Slot)
 		if _, err := n.wipeAndRelease(ctx, id); err != nil {
 			n.logf("native: wiping slot %d of deleted workspace %s failed: %v (retried at the next registration)", e.Slot, id, err)
 			continue
@@ -543,6 +578,20 @@ func (n *NativeRuntime) Reconcile(ctx context.Context, existing []string, before
 		n.logf("native: slot %d of deleted workspace %s wiped and released", e.Slot, id)
 	}
 	n.ReleaseStale(ctx)
+}
+
+// running asks slot's supervisor whether workspace id runs (unknown: yes).
+func (n *NativeRuntime) running(ctx context.Context, id string, slot int) bool {
+	st, err := n.Supervisor(slot).Call(ctx, supervisor.Request{Op: supervisor.OpStatus})
+	if err != nil {
+		return true
+	}
+	for _, w := range st.Workspaces {
+		if w.ID == id && w.Running {
+			return true
+		}
+	}
+	return false
 }
 
 // Status implements Runtime.

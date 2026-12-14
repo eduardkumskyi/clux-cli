@@ -280,10 +280,18 @@ What `install` sets up:
   another clux account on the same Mac is never touched). Each slot
   assignment records the backend URL and host id it was made for:
   after a login to another backend (or as another host), a workspace of
-  the same id never reaches the earlier workspace's files. Downgrading the
-  native daemons below this version once the pool has gaps or retired
-  accounts makes the older daemon reject `native.json`; re-run
-  `sudo clux native install` with the older clux to rewrite it. Root never writes
+  the same id never reaches the earlier workspace's files (assignments
+  from before this was recorded belong to the backend you were logged in
+  to). A workspace missing from the backend's list is only wiped when a
+  registration at least 10 minutes after the first miss still misses it
+  and it is not running, so one wrong list can't wipe live workspaces.
+  `native.json` stays format version 2 while the pool is numbered 1..N;
+  gaps or retired accounts make it version 3, which older daemons refuse
+  (fail closed): `clux update --version <older>` then stops at its check;
+  re-run `sudo clux native install` with the older clux to rewrite it.
+  `sudo clux native install` stops the pf daemon (the slot keeper) for its
+  duration and holds the native config lock, so it never reshapes the pool
+  while slots are claimed, added or removed. Root never writes
   inside a slot's home: it only creates the home itself, the slot's
   supervisor fills it.
 - **A pf firewall anchor** (`com.apple/clux`, root LaunchDaemon

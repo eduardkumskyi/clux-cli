@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // SlotMap is the owner side's workspace -> native slot assignment
@@ -32,9 +33,14 @@ type SlotMap struct {
 	mu     sync.Mutex
 	m      map[string]int
 	owners map[string]Identity
+	// missing: when a registration's list first lacked the workspace (a
+	// wipe is due only if a later one still lacks it; see Reconcile).
+	missing map[string]time.Time
 }
 
-// Identity names who a workspace id belongs to.
+// Identity names who a workspace id belongs to. Host 0 with a backend: an
+// assignment from before host ids were recorded, stamped with the only
+// backend it can belong to (StampLegacy); it is that backend's, any host.
 type Identity struct {
 	Backend string `json:"backend"`
 	Host    int64  `json:"host"`
@@ -50,13 +56,14 @@ type SlotEntry struct {
 }
 
 type slotMapFile struct {
-	Workspaces map[string]int      `json:"workspaces"`
-	Owners     map[string]Identity `json:"owners,omitempty"`
+	Workspaces map[string]int       `json:"workspaces"`
+	Owners     map[string]Identity  `json:"owners,omitempty"`
+	Missing    map[string]time.Time `json:"missing_since,omitempty"`
 }
 
 // LoadSlotMap reads the assignments (a missing file is an empty map).
 func LoadSlotMap(path string) (*SlotMap, error) {
-	s := &SlotMap{path: path, m: map[string]int{}, owners: map[string]Identity{}}
+	s := &SlotMap{path: path, m: map[string]int{}, owners: map[string]Identity{}, missing: map[string]time.Time{}}
 	b, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
@@ -69,8 +76,11 @@ func LoadSlotMap(path string) (*SlotMap, error) {
 		for id, n := range f.Workspaces {
 			if n >= 1 {
 				s.m[id] = n
-				if o := f.Owners[id]; o.Known() {
+				if o := f.Owners[id]; o.Backend != "" {
 					s.owners[id] = o
+				}
+				if t, ok := f.Missing[id]; ok {
+					s.missing[id] = t
 				}
 			}
 		}
@@ -138,7 +148,7 @@ func (s *SlotMap) Assign(id string, owner Identity, candidates []int, usable fun
 			continue
 		}
 		s.m[id] = n
-		if owner.Known() {
+		if owner.Backend != "" {
 			s.owners[id] = owner
 		}
 		if err := s.saveLocked(); err != nil {
@@ -149,6 +159,56 @@ func (s *SlotMap) Assign(id string, owner Identity, candidates []int, usable fun
 		return n, true, nil
 	}
 	return 0, false, nil
+}
+
+// StampLegacy records backend (normalized) as the owner of every
+// assignment that names none: before owners were recorded, the agent only
+// ever talked to the backend it is logged in to. From then on such an
+// entry is that backend's only (any host id of it, until one adopts it).
+func (s *SlotMap) StampLegacy(backend string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if backend == "" {
+		return 0, nil
+	}
+	n := 0
+	for id := range s.m {
+		if s.owners[id].Backend == "" {
+			s.owners[id] = Identity{Backend: backend}
+			n++
+		}
+	}
+	if n == 0 {
+		return 0, nil
+	}
+	return n, s.saveLocked()
+}
+
+// MissingSince is when a registration's list first lacked id.
+func (s *SlotMap) MissingSince(id string) (time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.missing[id]
+	return t, ok
+}
+
+// SetMissing records (t non-zero) or clears (zero t) when a registration's
+// list first lacked id.
+func (s *SlotMap) SetMissing(id string, t time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.m[id]; !ok {
+		return nil
+	}
+	if t.IsZero() {
+		if _, ok := s.missing[id]; !ok {
+			return nil
+		}
+		delete(s.missing, id)
+	} else {
+		s.missing[id] = t.UTC()
+	}
+	return s.saveLocked()
 }
 
 // SetOwner records who an assignment belongs to.
@@ -171,6 +231,7 @@ func (s *SlotMap) Release(id string) error {
 	}
 	delete(s.m, id)
 	delete(s.owners, id)
+	delete(s.missing, id)
 	return s.saveLocked()
 }
 
@@ -189,6 +250,9 @@ func (s *SlotMap) saveLocked() error {
 	f := slotMapFile{Workspaces: s.m}
 	if len(s.owners) > 0 {
 		f.Owners = s.owners
+	}
+	if len(s.missing) > 0 {
+		f.Missing = s.missing
 	}
 	b, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {

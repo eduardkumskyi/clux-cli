@@ -11,7 +11,10 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // The slot pool is elastic: the owner's host agent asks root for a new slot
@@ -43,7 +46,9 @@ type poolOps interface {
 	discardSlot(s Slot) (retired bool)
 	// commit records next as the configuration (native.json, pf.rules, the
 	// _cluxslots members) and returns once pf covers exactly next's uids.
-	commit(next *Config) error
+	// On failure everything is back at prev (one unit: no config naming a
+	// slot pf does not cover, no ghost slot after a restart).
+	commit(prev, next *Config) error
 	// startSlot writes the slot's log, socket directory and LaunchDaemon,
 	// makes sure nothing of the uid is left from an earlier life (a reused
 	// retired account) and starts its supervisor. Only after commit.
@@ -53,6 +58,33 @@ type poolOps interface {
 	// be deleted (Full Disk Access), so pf must keep covering the uid.
 	// Idempotent: a failed removal is retried.
 	destroySlot(s Slot) (retired bool, err error)
+}
+
+// healGhosts runs when the daemon starts: a slot the config names but
+// whose LaunchDaemon was never written (a crash between commit and
+// startSlot) and that nobody holds can never start; it is marked Removing,
+// so the owner's next shrink takes it out of the pool and its uid stops
+// counting against the cap.
+func (k *keeper) healGhosts() {
+	for _, s := range k.config().Slots {
+		if k.hasDaemon(s.N) {
+			continue
+		}
+		st, err := k.load(s.N)
+		if err != nil || st.ClaimedBy != "" || st.Removing {
+			continue
+		}
+		st.Known, st.Clean, st.Removing = true, false, true
+		st.LastError = "no LaunchDaemon: an interrupted add; marked for removal"
+		if err := k.save(st); err == nil {
+			k.logf("slot keeper: slot %d (%s) has no LaunchDaemon (interrupted add); marked for removal", s.N, s.User)
+		}
+	}
+}
+
+func supervisorPlistExists(n int) bool {
+	_, err := os.Lstat(filepath.Join(LaunchDaemonsDir, SupervisorLabel(n)+".plist"))
+	return err == nil
 }
 
 // pool serves KeeperOpPool.
@@ -77,12 +109,12 @@ func (k *keeper) addSlot(ctx context.Context) KeeperResponse {
 	next := cfg.WithSlot(s)
 	err = next.Validate()
 	if err == nil {
-		err = k.poolOps.commit(next)
+		err = k.poolOps.commit(cfg, next)
 	}
 	if err != nil {
 		k.logf("slot keeper: adding slot %d (%s, uid %d) failed: %v; rolling back", n, s.User, s.UID, err)
 		if k.poolOps.discardSlot(s) {
-			k.logf("slot keeper: the account %s (uid %d) could not be deleted; it has no home, no daemon and no password", s.User, s.UID)
+			k.retire(cfg, s)
 		}
 		return KeeperResponse{Error: fmt.Sprintf("adding slot %d: %v", n, err)}
 	}
@@ -152,7 +184,7 @@ func (k *keeper) removeSlot(ctx context.Context, n int) KeeperResponse {
 		return KeeperResponse{Error: fmt.Sprintf("removing slot %d: %v", n, err), State: &st}
 	}
 	next := cfg.WithoutSlot(n, retired)
-	if err := k.poolOps.commit(next); err != nil {
+	if err := k.poolOps.commit(cfg, next); err != nil {
 		// The slot stays in the config, marked Removing (never claimed, and
 		// its uid stays covered by pf); the next removal retries.
 		st.LastError = err.Error()
@@ -174,6 +206,27 @@ func (k *keeper) removeSlot(ctx context.Context, n int) KeeperResponse {
 	}
 	k.logf("slot keeper: removed slot %d (%s, %s); the pool has %d slot(s)", n, s.User, how, len(next.Slots))
 	return KeeperResponse{OK: true, Retired: retired}
+}
+
+// retire records an account a rolled-back add could not delete as retired,
+// so pf keeps blocking it and the setuid sweep keeps covering it (pool lock
+// held). A retired account that is already recorded stays as it is.
+func (k *keeper) retire(cfg *Config, s Slot) {
+	for _, r := range cfg.Retired {
+		if r.N == s.N {
+			return
+		}
+	}
+	next := cfg.WithoutSlot(0, false)
+	next.Retired = append(append([]Slot(nil), cfg.Retired...), s)
+	if err := k.poolOps.commit(cfg, next); err != nil {
+		k.logf("slot keeper: the account %s (uid %d) could not be deleted nor recorded as retired: %v; it has no home, no daemon and no password", s.User, s.UID, err)
+		return
+	}
+	k.cfgMu.Lock()
+	k.cfg = next
+	k.cfgMu.Unlock()
+	k.logf("slot keeper: the account %s (uid %d) could not be deleted; recorded as retired (blocked by pf)", s.User, s.UID)
 }
 
 // systemPoolOps is poolOps on the real system (root).
@@ -232,29 +285,52 @@ func (o *systemPoolOps) discardSlot(s Slot) bool {
 	return retired
 }
 
-func (o *systemPoolOps) commit(next *Config) error {
+func (o *systemPoolOps) commit(prev, next *Config) error {
 	if err := next.Validate(); err != nil {
 		return err
 	}
 	if err := ensureMembers(SlotsGroup, slotUserNames(next.Slots)); err != nil {
 		return err
 	}
+	saved, err := o.write(next)
+	if err == nil {
+		if o.k.reconfigure == nil {
+			err = errors.New("no pf daemon to apply the new slot set")
+		} else {
+			// On failure the pf daemon keeps the previous rules loaded.
+			err = o.k.reconfigure(saved)
+		}
+		if err == nil {
+			return nil
+		}
+	}
+	// Back to prev as a unit: native.json and pf.rules name the same slots
+	// pf covers, so a restarted daemon finds no ghost slot.
+	if _, rerr := o.write(prev); rerr != nil {
+		o.k.logf("slot keeper: restoring the previous slot set after %v: %v", err, rerr)
+	}
+	if merr := ensureMembers(SlotsGroup, slotUserNames(prev.Slots)); merr != nil {
+		o.k.logf("slot keeper: restoring %s members: %v", SlotsGroup, merr)
+	}
+	return err
+}
+
+// write records cfg's slots in native.json (under the config lock, keeping
+// what else the file holds) and pf.rules; it returns the file's new content.
+func (o *systemPoolOps) write(cfg *Config) (*Config, error) {
 	var saved *Config
 	err := updateConfigFile(ConfigPath, 0, 0, func(c *Config) error {
-		c.Slots, c.Retired = next.Slots, next.Retired
+		c.Slots, c.Retired = cfg.Slots, cfg.Retired
 		saved = c
 		return nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := writeFileSafe(PFRulesPath, []byte(PFRules(saved.AgentUIDs(), saved.OwnerUID, saved.ProxyPort, nil)), 0o644, 0, 0); err != nil {
-		return err
+		return saved, err
 	}
-	if o.k.reconfigure == nil {
-		return errors.New("no pf daemon to apply the new slot set")
-	}
-	return o.k.reconfigure(saved)
+	return saved, nil
 }
 
 func (o *systemPoolOps) startSlot(cfg *Config, s Slot) error {
@@ -329,6 +405,28 @@ func destroySlotSystem(s Slot, logf func(string, ...any)) (bool, error) {
 	return retired, nil
 }
 
+// nativeLockFile is the advisory lock (flock) that serializes writers of
+// native.json across processes: the pf daemon's pool changes and
+// self-updates, and `clux native install`.
+const nativeLockFile = ".native.lock"
+
+// lockNativeConfig takes the exclusive native config lock in dir (a
+// root-owned directory), waiting for it; the returned func releases it.
+func lockNativeConfig(dir string) (func(), error) {
+	f, err := os.OpenFile(filepath.Join(dir, nativeLockFile), os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("native config lock: %w", err)
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("native config lock: %w", err)
+	}
+	return func() {
+		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+		f.Close()
+	}, nil
+}
+
 // reconfigureTimeout bounds how long a pool change waits for the pf daemon
 // to load the new uid set.
 const reconfigureTimeout = 30 * time.Second
@@ -342,6 +440,13 @@ var configFileMu sync.Mutex
 func updateConfigFile(path string, uid, gid int, change func(*Config) error) error {
 	configFileMu.Lock()
 	defer configFileMu.Unlock()
+	// Across processes too: `clux native install` holds it while it
+	// reshapes the pool.
+	unlock, err := lockNativeConfig(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	c, err := loadConfig(path)
 	if err != nil {
 		return err
@@ -349,6 +454,7 @@ func updateConfigFile(path string, uid, gid int, change func(*Config) error) err
 	if err := change(c); err != nil {
 		return err
 	}
+	c.Version = c.FormatVersion()
 	if err := c.Validate(); err != nil {
 		return err
 	}

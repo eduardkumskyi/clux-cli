@@ -58,11 +58,12 @@ func RunPFD(ctx context.Context, opts PFDOptions) error {
 	if err != nil {
 		return fmt.Errorf("slot keeper: %w", err)
 	}
+	k.healGhosts()
 	// Pool changes (keeperpool_darwin.go) reach the loop below, which owns
 	// the pf state; the keeper waits until pf covers the new uid set.
 	reconf := make(chan pfReconfig)
 	k.reconfigure = func(next *Config) error {
-		done := make(chan struct{})
+		done := make(chan error, 1)
 		select {
 		case reconf <- pfReconfig{cfg: next, done: done}:
 		case <-ctx.Done():
@@ -71,8 +72,8 @@ func RunPFD(ctx context.Context, opts PFDOptions) error {
 			return errors.New("the pf daemon did not take the new slot set")
 		}
 		select {
-		case <-done:
-			return nil
+		case err := <-done:
+			return err
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -105,12 +106,14 @@ func RunPFD(ctx context.Context, opts PFDOptions) error {
 		case <-restart:
 			return stop("restarting onto the updated binary")
 		case r := <-reconf:
-			d.uids = r.cfg.AgentUIDs()
-			d.load(PFRules(d.uids, cfg.OwnerUID, cfg.ProxyPort, ls), true)
-			d.verify()
+			err := d.reconfigure(r.cfg.AgentUIDs(), ls)
 			d.writeStatus()
-			logf("pf: agent uids now %v", d.uids)
-			close(r.done)
+			if err != nil {
+				logf("pf: %v", err)
+			} else {
+				logf("pf: agent uids now %v", d.uids)
+			}
+			r.done <- err
 			continue
 		case <-t.C:
 		}
@@ -137,11 +140,29 @@ func RunPFD(ctx context.Context, opts PFDOptions) error {
 	}
 }
 
-// pfReconfig is a new slot set for the pf loop; done is closed once pf
-// holds rules for it and the status says so.
+// pfReconfig is a new slot set for the pf loop; done gets nil once pf
+// holds rules for it (and the status says so), else why not.
 type pfReconfig struct {
 	cfg  *Config
-	done chan struct{}
+	done chan error
+}
+
+// reconfigure loads the rules for a new agent uid set. Only when pf really
+// holds them do d.uids (what the loop renders) and the published uids
+// change; otherwise the previous set is loaded again and an error returned,
+// so a pool change never proceeds on a uid pf does not cover.
+func (d *pfd) reconfigure(uids []int, ls []Listener) error {
+	old := d.uids
+	rules := PFRules(uids, d.cfg.OwnerUID, d.cfg.ProxyPort, ls)
+	d.uids = uids
+	d.load(rules, true)
+	if d.loaded && d.current == rules {
+		return nil
+	}
+	why := d.lastErr
+	d.uids = old
+	d.load(PFRules(old, d.cfg.OwnerUID, d.cfg.ProxyPort, ls), true)
+	return fmt.Errorf("pf did not load the rules for agent uids %v (%s); keeping %v", uids, why, old)
 }
 
 // pfctlFunc runs pfctl with args (and stdin, if any), returning stdout and,
@@ -170,6 +191,7 @@ type pfd struct {
 	writeStatusFile func(PFStatus)
 
 	current    string // rules text last loaded
+	loadedUIDs []int  // the agent uids current covers (published)
 	shown      string // `pfctl -a anchor -s rules` right after that load
 	loaded     bool   // current is what pf holds (as of the last check)
 	mainAnchor bool   // main ruleset evaluates com.apple/*
@@ -195,6 +217,7 @@ func (d *pfd) load(rules string, force bool) {
 		return
 	}
 	d.current, d.shown, d.loaded, d.lastErr = rules, shown, true, ""
+	d.loadedUIDs = append([]int(nil), d.uids...)
 	if err := writeFileSafe(PFEffectivePath, []byte(rules), 0o644, 0, 0); err != nil {
 		d.logf("writing %s: %v", PFEffectivePath, err)
 	}
@@ -279,7 +302,7 @@ func (d *pfd) isEnabled() bool {
 func (d *pfd) status() PFStatus {
 	return PFStatus{
 		Enabled: d.enabled, RulesLoaded: d.loaded, MainAnchor: d.mainAnchor, Anchor: PFAnchor,
-		UIDs: d.uids, ListenerPorts: d.ports, ProxyPassed: d.proxyUp, Updated: time.Now().UTC().Format(time.RFC3339), Error: d.lastErr,
+		UIDs: d.loadedUIDs, ListenerPorts: d.ports, ProxyPassed: d.proxyUp, Updated: time.Now().UTC().Format(time.RFC3339), Error: d.lastErr,
 	}
 }
 

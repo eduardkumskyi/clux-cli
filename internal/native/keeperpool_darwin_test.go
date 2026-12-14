@@ -4,6 +4,7 @@ package native
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // fakePoolOps records the pool changes root would make.
@@ -22,6 +24,9 @@ type fakePoolOps struct {
 	startErr   error
 	destroyErr error
 	retire     bool
+	// commitFails: how many commits fail with commitErr next.
+	commitFails int
+	keepAccount bool // discardSlot can't delete the account
 }
 
 func (f *fakePoolOps) add(s string) {
@@ -60,18 +65,31 @@ func (f *fakePoolOps) createSlot(cfg *Config, n int) (Slot, error) {
 
 func (f *fakePoolOps) discardSlot(s Slot) bool {
 	f.add(fmt.Sprintf("discard %d", s.N))
-	return false
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.keepAccount
 }
 
-func (f *fakePoolOps) commit(next *Config) error {
-	var ns []string
+func (f *fakePoolOps) commit(prev, next *Config) error {
+	var ns, rs []string
 	for _, s := range next.Slots {
 		ns = append(ns, fmt.Sprint(s.N))
 	}
-	f.add("commit " + strings.Join(ns, ","))
+	for _, s := range next.Retired {
+		rs = append(rs, fmt.Sprint(s.N))
+	}
+	entry := "commit " + strings.Join(ns, ",")
+	if len(rs) > 0 {
+		entry += " retired " + strings.Join(rs, ",")
+	}
+	f.add(entry)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.commitErr
+	if f.commitFails > 0 {
+		f.commitFails--
+		return f.commitErr
+	}
+	return nil
 }
 
 func (f *fakePoolOps) startSlot(_ *Config, s Slot) error {
@@ -156,7 +174,9 @@ func TestKeeperAddsSlots(t *testing.T) {
 func TestKeeperRollsBackAFailedAdd(t *testing.T) {
 	tk, ops := newPoolKeeper(t)
 	ctx := context.Background()
-	ops.set(func(f *fakePoolOps) { f.commitErr = errors.New("pf daemon did not take the new slot set") })
+	ops.set(func(f *fakePoolOps) {
+		f.commitErr, f.commitFails = errors.New("pf daemon did not take the new slot set"), 1
+	})
 	if _, err := tk.client.AddSlot(ctx); err == nil {
 		t.Fatal("commit failure swallowed")
 	}
@@ -168,6 +188,56 @@ func TestKeeperRollsBackAFailedAdd(t *testing.T) {
 	}
 	if n := len(tk.k.config().Slots); n != 2 {
 		t.Fatalf("pool has %d slots", n)
+	}
+
+	// An account the rollback can't delete is recorded as retired (pf keeps
+	// blocking it, the setuid sweep keeps covering it).
+	ops.reset()
+	ops.set(func(f *fakePoolOps) { f.commitFails, f.keepAccount = 1, true })
+	if _, err := tk.client.AddSlot(ctx); err == nil {
+		t.Fatal("commit failure swallowed")
+	}
+	if got := ops.calls(); got != "create 3; commit 1,2,3; discard 3; commit 1,2 retired 3" {
+		t.Fatalf("order: %s", got)
+	}
+	if cfg := tk.k.config(); len(cfg.Retired) != 1 || cfg.Retired[0].N != 3 {
+		t.Fatalf("not retired: %+v", cfg)
+	}
+}
+
+// Finding: a slot removed and added again between the lookup and the lock
+// let a claim or wipe act on the new slot with the old one's uid.
+func TestKeeperRechecksTheSlotUnderItsLock(t *testing.T) {
+	tk, _ := newPoolKeeper(t)
+	s, mu, _, _ := tk.k.slot(2)
+	if err := tk.k.sameSlot(s, mu); err != nil {
+		t.Fatal(err)
+	}
+	tk.k.cfgMu.Lock()
+	tk.k.slots[2] = &sync.Mutex{} // removed and added again
+	tk.k.cfgMu.Unlock()
+	if err := tk.k.sameSlot(s, mu); err == nil {
+		t.Fatal("a replaced slot passed the check")
+	}
+}
+
+// Finding: after a crash between commit and startSlot, a slot the config
+// names has no LaunchDaemon and can never start nor (unknown to root) be
+// removed. The daemon marks it for removal when it starts.
+func TestKeeperHealsSlotsWithoutADaemon(t *testing.T) {
+	tk, _ := newPoolKeeper(t)
+	ctx := context.Background()
+	tk.k.hasDaemon = func(n int) bool { return n != 2 }
+	tk.k.healGhosts()
+	st, err := tk.client.State(ctx, 2)
+	if err != nil || !st.Removing || !st.Removable() || st.Free() {
+		t.Fatalf("ghost slot state %+v %v", st, err)
+	}
+	if st, _ := tk.client.State(ctx, 1); st.Removing {
+		t.Fatal("slot with a daemon marked")
+	}
+	if err := tk.client.RemoveSlot(ctx, 2); err != nil {
+		t.Fatalf("removing the ghost: %v", err)
 	}
 }
 
@@ -213,7 +283,7 @@ func TestKeeperRemovesOnlyFreeSlots(t *testing.T) {
 	if len(cfg.Slots) != 1 || len(cfg.Retired) != 1 || cfg.Retired[0].N != 2 {
 		t.Fatalf("config after removal: %+v", cfg)
 	}
-	if got := ops.calls(); got != "destroy 2; commit 1" {
+	if got := ops.calls(); got != "destroy 2; commit 1 retired 2" {
 		t.Fatalf("order: %s", got)
 	}
 	// The last slot stays, even wiped and free.
@@ -245,7 +315,7 @@ func TestKeeperRetriesAFailedRemoval(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	ops.set(func(f *fakePoolOps) { f.commitErr = errors.New("writing native.json: disk full") })
+	ops.set(func(f *fakePoolOps) { f.commitErr, f.commitFails = errors.New("writing native.json: disk full"), 1 })
 	if err := tk.client.RemoveSlot(ctx, 2); err == nil {
 		t.Fatal("commit failure swallowed")
 	}
@@ -259,7 +329,6 @@ func TestKeeperRetriesAFailedRemoval(t *testing.T) {
 	if _, err := tk.client.Wipe(ctx, 2, ""); err == nil {
 		t.Fatal("wiped a half-removed slot")
 	}
-	ops.set(func(f *fakePoolOps) { f.commitErr = nil })
 	ops.reset()
 	if err := tk.client.RemoveSlot(ctx, 2); err != nil {
 		t.Fatalf("retried removal: %v", err)
@@ -282,5 +351,42 @@ func TestKeeperClientMapsOldDaemonErrors(t *testing.T) {
 	}
 	if err := noSuchSlot(errors.New("no slot 3"), 3); !errors.Is(err, ErrNoSuchSlot) {
 		t.Errorf("no slot 3 not mapped: %v", err)
+	}
+}
+
+// `clux native install` holds the native config lock while it reshapes the
+// pool; the daemon's config writes wait for it.
+func TestConfigWritesWaitForTheInstallLock(t *testing.T) {
+	old := trustedUIDs
+	trustedUIDs = []int{0, os.Getuid()}
+	t.Cleanup(func() { trustedUIDs = old })
+	d := shortTempDir(t)
+	path := d + "/native.json"
+	cfg := poolConfig([]Slot{{1, "_clux1", 431, 431}}, nil)
+	cfg.Version = cfg.FormatVersion()
+	b, _ := json.Marshal(cfg)
+	os.WriteFile(path, b, 0o644)
+	unlock, err := lockNativeConfig(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- updateConfigFile(path, os.Getuid(), os.Getgid(), func(c *Config) error {
+			c.CLIVersion = "v9.9.9"
+			return nil
+		})
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("config written while install held the lock: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if c, err := loadConfig(path); err != nil || c.CLIVersion != "v9.9.9" {
+		t.Fatalf("%+v %v", c, err)
 	}
 }
