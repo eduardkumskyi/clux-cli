@@ -224,6 +224,13 @@ workspace's container and runs it again, so a workspace created by an older
 CLI (unprivileged, no Docker inside) gets Docker on its first start after
 `clux update`.
 
+Next to it there is a second container, `clux-ws-<id>-disk`, that is created
+but never started: it uses no CPU or memory. While a workspace sleeps it has no
+container of its own, and the `-disk` one keeps Docker from counting its volume
+as unused, so a cleanup of unused volumes does not delete the project's files.
+Removing stopped containers removes it too; the next start makes it again.
+Deleting the workspace removes both.
+
 ## Native macOS runtime (iOS development)
 
 By default a workspace is a Linux container on your Docker daemon, which

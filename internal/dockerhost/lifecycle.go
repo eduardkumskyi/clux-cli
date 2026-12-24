@@ -243,10 +243,12 @@ func Start(ctx context.Context, req StartRequest) (StartResult, error) {
 		return StartResult{}, err
 	}
 
+	keepDisk(ctx, req.ContainerName, req.VolumeName, req.Image)
 	return StartResult{SidecarPort: port}, nil
 }
 
-// Stop stops and removes the named container. Both docker stop and docker
+// Stop stops and removes the named container; the disk keeper stays, so the
+// data volume still counts as in use (diskkeeper.go). Both docker stop and docker
 // rm treat "no such container" as success -- workspace.stop is idempotent
 // by contract (ByocWorkspaceProvider.stop/replace may be called on a
 // workspace whose container is already gone).
@@ -256,6 +258,7 @@ func Stop(ctx context.Context, containerName string) error {
 		return err
 	}
 	defer unlock()
+	keepDiskOf(ctx, containerName)
 	return stopAndRemove(ctx, containerName)
 }
 
@@ -293,6 +296,10 @@ func Delete(ctx context.Context, containerName, volumeName string) (DeleteResult
 	defer unlock()
 	if err := stopAndRemove(ctx, containerName); err != nil {
 		return DeleteResult{}, err
+	}
+
+	if err := dropDiskKeeper(ctx, containerName); err != nil {
+		return DeleteResult{}, fmt.Errorf("docker rm failed: %s", dockerMessage(err))
 	}
 
 	freedGB := measureVolumeGB(ctx, volumeName)
