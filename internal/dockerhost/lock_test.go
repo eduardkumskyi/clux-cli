@@ -92,7 +92,8 @@ func TestConcurrentStartsOnSameContainerAreSerialized(t *testing.T) {
 	}
 	wg.Wait()
 
-	// With the lock, each start's sequence (stop, rm, run, inspect, port)
+	// With the lock, each start's sequence (stop, rm, run, inspect, port,
+	// then the disk keeper: inspect, rm, create)
 	// must not interleave with the other's.
 	var seq []string
 	for _, c := range f.calls {
@@ -101,7 +102,7 @@ func TestConcurrentStartsOnSameContainerAreSerialized(t *testing.T) {
 		}
 		seq = append(seq, strings.Fields(c)[0])
 	}
-	want := []string{"stop", "rm", "run", "inspect", "port", "stop", "rm", "run", "inspect", "port"}
+	want := []string{"stop", "rm", "run", "inspect", "port", "inspect", "rm", "create", "stop", "rm", "run", "inspect", "port", "inspect", "rm", "create"}
 	if strings.Join(seq, ",") != strings.Join(want, ",") {
 		t.Fatalf("interleaved docker calls:\n got %v\nwant %v", seq, want)
 	}
