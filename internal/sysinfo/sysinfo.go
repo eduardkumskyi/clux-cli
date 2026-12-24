@@ -13,6 +13,8 @@ type Info struct {
 	CPUCores       float64
 	MemoryMB       int64
 	StorageGBTotal int64
+	// Load is set by the caller for heartbeats (ReadLoad); nil = unknown.
+	Load *Load
 	// MachineID (internal/machineid) is not collected here; the caller
 	// sets it, and only the register frame carries it.
 	MachineID string

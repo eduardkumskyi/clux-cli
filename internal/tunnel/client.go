@@ -372,6 +372,12 @@ func heartbeatFrame(info sysinfo.Info, cliVersion string, caps map[string]any) m
 	if caps != nil {
 		f["capabilities"] = withFeatures(caps)
 	}
+	if info.Load != nil {
+		f["load"] = map[string]any{
+			"memory":         info.Load.Memory,
+			"memory_free_mb": info.Load.MemoryFreeMB,
+		}
+	}
 	return f
 }
 

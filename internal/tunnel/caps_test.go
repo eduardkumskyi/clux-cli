@@ -171,3 +171,14 @@ func TestCommandFramesReachHandleCommand(t *testing.T) {
 		t.Fatalf("missing %v", want)
 	}
 }
+
+func TestHeartbeatCarriesLoadOnlyWhenKnown(t *testing.T) {
+	if _, ok := heartbeatFrame(sysinfo.Info{}, "1", nil)["load"]; ok {
+		t.Error("load sent without a reading")
+	}
+	info := sysinfo.Info{Load: &sysinfo.Load{Memory: sysinfo.MemoryWarning, MemoryFreeMB: 900}}
+	load, _ := heartbeatFrame(info, "1", nil)["load"].(map[string]any)
+	if load["memory"] != "warning" || load["memory_free_mb"] != int64(900) {
+		t.Errorf("load = %v", load)
+	}
+}
