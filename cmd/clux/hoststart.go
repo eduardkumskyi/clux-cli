@@ -512,6 +512,10 @@ func (h *hostLoop) setCurrent(s *tunnel.Session) {
 	}
 }
 
+// loadSampleInterval is how often memory pressure is looked at between
+// heartbeats.
+const loadSampleInterval = 5 * time.Second
+
 // session dials, registers and runs one tunnel session. lived is how long
 // the session stayed registered (0 if it never registered); immediate means
 // the next attempt should not wait (sleep/wake, network change).
@@ -557,24 +561,36 @@ func (h *hostLoop) session(ctx context.Context) (lived time.Duration, immediate 
 	go func() {
 		ticker := time.NewTicker(h.interval)
 		defer ticker.Stop()
+		// A change of memory pressure goes out at once: the backend holds back
+		// new turns on it.
+		loadTicker := time.NewTicker(loadSampleInterval)
+		defer loadTicker.Stop()
+		sentMemory := ""
 		for {
 			select {
 			case <-sessionCtx.Done():
 				return
-			case <-ticker.C:
-				info, err := sysinfo.Collect(config.DefaultStorageRoot())
-				if err != nil {
-					h.log.Printf("collecting system info for heartbeat: %v", err)
+			case <-loadTicker.C:
+				if load, ok := sysinfo.ReadLoad(); !ok || load.Memory == sentMemory {
 					continue
 				}
-				// Capabilities ride along only when they changed (e.g. the
-				// supervisor came up, or Xcode was updated).
-				var changed map[string]any
-				if c := h.caps.Collect(sessionCtx); capsKey(c) != sentCaps {
-					changed, sentCaps = c, capsKey(c)
-				}
-				sess.SendHeartbeat(info, version, changed)
+			case <-ticker.C:
 			}
+			info, err := sysinfo.Collect(config.DefaultStorageRoot())
+			if err != nil {
+				h.log.Printf("collecting system info for heartbeat: %v", err)
+				continue
+			}
+			// Capabilities ride along only when they changed (e.g. the
+			// supervisor came up, or Xcode was updated).
+			var changed map[string]any
+			if c := h.caps.Collect(sessionCtx); capsKey(c) != sentCaps {
+				changed, sentCaps = c, capsKey(c)
+			}
+			if load, ok := sysinfo.ReadLoad(); ok {
+				info.Load, sentMemory = &load, load.Memory
+			}
+			sess.SendHeartbeat(info, version, changed)
 		}
 	}()
 
