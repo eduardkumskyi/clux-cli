@@ -47,6 +47,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Kind says which engine is in use, for `clux doctor` and log lines.
@@ -124,12 +125,20 @@ func Current() Endpoint {
 	return *cur
 }
 
+// waitDelay is how long a docker command may keep its output open after it
+// was ended or exited.
+const waitDelay = 5 * time.Second
+
 // Command is exec.CommandContext for `docker args...` against the current
 // endpoint. A caller adding variables appends them to cmd.Env (which is
 // already set when the endpoint has any; later entries win).
 func Command(ctx context.Context, args ...string) *exec.Cmd {
 	e := Current()
 	cmd := exec.CommandContext(ctx, e.Docker, args...)
+	// Docker Desktop's docker is a wrapper: ending it on a timeout leaves its
+	// child holding the output pipe, and without this Wait never returns. A
+	// Docker that hung (full disk) stopped the heartbeats that way.
+	cmd.WaitDelay = waitDelay
 	if len(e.Env) > 0 {
 		cmd.Env = append(os.Environ(), e.Env...)
 	}
